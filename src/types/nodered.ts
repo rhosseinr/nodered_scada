@@ -2,11 +2,13 @@ export type NRNodeType =
   | 'inject'
   | 'debug'
   | 'function'
+  | 'custom_function'
   | 'switch'
   | 'change'
   | 'template'
   | 'delay'
   | 'mqtt_in'
+  | 'sensor_sim'
   | 'ui_gauge'
   | 'ui_text'
   | 'ui_switch'
@@ -46,11 +48,19 @@ export interface NRNode {
   payloadType?: PayloadType;
   topic?: string;
   repeatSec?: number;
-  // mqtt_in
+  // mqtt_in & sensor_sim
   mqttTopic?: string;
   broker?: string;
-  // function
+  // sensor noise & random error simulation (inject / mqtt_in / sensor_sim)
+  noiseEnabled?: boolean;
+  noiseStdDev?: number;
+  noiseDistribution?: 'uniform' | 'gaussian';
+  noiseFields?: string;
+  errorRatePct?: number;
+  errorMode?: 'drop' | 'null' | 'spike' | 'corrupt';
+  // function & custom_function
   func?: string;
+  setupFunc?: string;
   outputs?: number;
   // switch
   property?: string;
@@ -176,4 +186,45 @@ export interface FlowExportItem {
   y?: number;
   wires?: string[][];
   [key: string]: unknown;
+}
+
+export const DASHBOARD_WIDGET_TYPES = [
+  'ui_gauge',
+  'ui_text',
+  'ui_switch',
+  'ui_chart',
+  'ui_table',
+  'ui_env_chart',
+] as const;
+
+export type DashboardWidgetType = (typeof DASHBOARD_WIDGET_TYPES)[number];
+
+export function isDashboardWidgetNode(node: NRNode): boolean {
+  return (DASHBOARD_WIDGET_TYPES as readonly string[]).includes(node.type);
+}
+
+export type NoiseDistribution = 'uniform' | 'gaussian';
+export type SensorErrorMode = 'drop' | 'null' | 'spike' | 'corrupt';
+
+export function isSensorSourceType(type: NRNodeType): boolean {
+  return type === 'inject' || type === 'mqtt_in' || type === 'sensor_sim';
+}
+
+export function isSensorSourceNode(node: NRNode): boolean {
+  return isSensorSourceType(node.type);
+}
+
+export interface DashboardConfig {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  widgetIds: string[];
+  isDefault: boolean;
+  ownerId?: string;
+  updatedBy?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+  /** True only for locally-derived starter dashboards not yet saved to Firestore */
+  isLocalStarter?: boolean;
 }

@@ -134,6 +134,66 @@
         }
       },
       "required": ["id", "label", "description", "nodes", "ownerId", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "DashboardDocument": {
+      "title": "DashboardDocument",
+      "description": "A managed dashboard grouping and ordering selected UI widget nodes across flows.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Dashboard ID matching document ID.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Dashboard display title.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "description": "Short description of the dashboard purpose.",
+          "maxLength": 500
+        },
+        "category": {
+          "type": "string",
+          "description": "Category label for filtering dashboards.",
+          "maxLength": 80
+        },
+        "widgetIds": {
+          "type": "array",
+          "description": "Bounded ordered list (max 50) of widget node IDs included in this dashboard."
+        },
+        "isDefault": {
+          "type": "boolean",
+          "description": "Whether this dashboard is marked as the default workspace dashboard."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the user who created the dashboard.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "UID of the user who last updated the dashboard.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the dashboard was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the dashboard was last modified."
+        }
+      },
+      "required": ["id", "title", "description", "category", "widgetIds", "isDefault", "ownerId", "updatedBy", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -152,6 +212,10 @@
     "/flows/{flowId}": {
       "schema": { "$ref": "#/entities/FlowDocument" },
       "description": "Shared Node-RED flows accessible to authenticated workspace members according to their role."
+    },
+    "/dashboards/{dashboardId}": {
+      "schema": { "$ref": "#/entities/DashboardDocument" },
+      "description": "Managed workspace dashboards storing ordered widget node references across flows."
     }
   }
 }

@@ -1,7 +1,13 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Trash2, Zap } from 'lucide-react';
 import { getNodeInputCount, getNodeOutputCount, NODE_CATALOG } from '../data/nodeCatalog';
-import type { NRNode, NRNodeType, NodeRuntimeStatus, WirePulse } from '../types/nodered';
+import {
+  isSensorSourceNode,
+  type NRNode,
+  type NRNodeType,
+  type NodeRuntimeStatus,
+  type WirePulse,
+} from '../types/nodered';
 import { getNodeIcon } from './NodePalette';
 
 const NODE_WIDTH = 176;
@@ -304,7 +310,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           const inputs = getNodeInputCount(node);
           const outputs = getNodeOutputCount(node);
           const isSelected = selectedNodeId === node.id;
-          const isSource = node.type === 'inject' || node.type === 'mqtt_in';
+          const isSource = isSensorSourceNode(node);
           const status = statuses[node.id];
 
           return (
@@ -323,7 +329,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 onSelectNode(node.id, true);
               }}
             >
-              {/* Trigger button on left side of inject/mqtt_in nodes (classic Node-RED UX) */}
+              {/* Trigger button on left side of inject/mqtt_in/sensor_sim nodes (classic Node-RED UX) */}
               {isSource && (
                 <button
                   type="button"
@@ -331,7 +337,13 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                     e.stopPropagation();
                     onTriggerNode(node.id);
                   }}
-                  title={node.type === 'mqtt_in' ? 'شبیه‌سازی دریافت پیام MQTT' : 'ارسال پیام (Inject)'}
+                  title={
+                    node.type === 'sensor_sim'
+                      ? 'تزریق داده حسگر (با نویز/خطای شبیه‌سازی‌شده)'
+                      : node.type === 'mqtt_in'
+                      ? 'شبیه‌سازی دریافت پیام MQTT'
+                      : 'ارسال پیام (Inject)'
+                  }
                   style={{ top: (height - 26) / 2 }}
                   className="absolute -left-[28px] w-[26px] h-[26px] rounded-l-md border border-r-0 border-[#64748B] bg-[#E2E8F0] hover:bg-[#991B1B] hover:border-[#991B1B] hover:text-white text-[#334155] flex items-center justify-center transition-colors shadow-xs cursor-pointer"
                 >
@@ -382,8 +394,15 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                   >
                     {def.label}
                     {node.type === 'switch' && node.rules ? ` · ${node.rules.length}` : ''}
-                    {node.type === 'function' && (node.outputs ?? 1) > 1 ? ` · ${node.outputs} out` : ''}
+                    {(node.type === 'function' || node.type === 'custom_function') && (node.outputs ?? 1) > 1
+                      ? ` · ${node.outputs} out`
+                      : ''}
+                    {node.type === 'custom_function' && node.setupFunc?.trim() ? ' · hook' : ''}
                     {node.type === 'delay' && node.timeoutMs ? ` · ${node.timeoutMs}ms` : ''}
+                    {isSource && node.noiseEnabled && (node.noiseStdDev ?? 0) > 0
+                      ? ` · ±${node.noiseStdDev}`
+                      : ''}
+                    {isSource && (node.errorRatePct ?? 0) > 0 ? ` · ${node.errorRatePct}% err` : ''}
                   </div>
                 </div>
               </div>

@@ -22,8 +22,9 @@ const PERMISSION_MATRIX: Array<{
   { action: 'افزودن، ویرایش و اتصال نودها', admin: true, editor: true, viewer: false },
   { action: 'ساخت جریان جدید و دیپلوی در دیتابیس', admin: true, editor: true, viewer: false },
   { action: 'ورودی / خروجی JSON جریان‌ها', admin: true, editor: true, viewer: false },
-  { action: 'حذف جریان‌های ساخته‌شده توسط خود', admin: true, editor: true, viewer: false },
-  { action: 'حذف جریان‌های سایر کاربران', admin: true, editor: false, viewer: false },
+  { action: 'ساخت، ویرایش و چینش ویجت‌های داشبورد', admin: true, editor: true, viewer: false },
+  { action: 'حذف جریان‌ها و داشبوردهای ساخته‌شده توسط خود', admin: true, editor: true, viewer: false },
+  { action: 'حذف جریان‌ها و داشبوردهای سایر کاربران', admin: true, editor: false, viewer: false },
   { action: 'مدیریت کاربران و تغییر سطح دسترسی', admin: true, editor: false, viewer: false },
 ];
 

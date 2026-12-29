@@ -1,5 +1,21 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, Lightbulb, Play, Search, Trash2, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  Copy,
+  Eye,
+  LayoutGrid,
+  Lightbulb,
+  List,
+  Pencil,
+  Play,
+  Plus,
+  Search,
+  Star,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   CartesianGrid,
   Line,
@@ -9,15 +25,38 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import type { DashboardValue, NRFlow, NRNode } from '../types/nodered';
+import {
+  isDashboardWidgetNode,
+  isSensorSourceNode,
+  type DashboardConfig,
+  type DashboardValue,
+  type NRFlow,
+  type NRNode,
+} from '../types/nodered';
+import { DashboardManagerModal, type WidgetReference } from './DashboardManagerModal';
 
 interface DashboardPreviewProps {
   flows: NRFlow[];
   activeFlow: NRFlow;
+  dashboards: DashboardConfig[];
+  dashboardsLoading: boolean;
   values: Record<string, DashboardValue>;
+  canEdit: boolean;
+  canDeleteDashboard: (dashboard: DashboardConfig) => boolean;
   onTriggerNode: (flowId: string, nodeId: string) => void;
   onClearTableRows: (nodeId: string) => void;
   onGoToCanvas: () => void;
+  onSaveDashboard: (draft: {
+    id: string;
+    title: string;
+    description: string;
+    category: string;
+    widgetIds: string[];
+    isDefault: boolean;
+  }, existing?: DashboardConfig | null) => Promise<boolean>;
+  onDuplicateDashboard: (dashboard: DashboardConfig) => Promise<void>;
+  onSetDefaultDashboard: (dashboard: DashboardConfig) => Promise<void>;
+  onDeleteDashboard: (dashboard: DashboardConfig) => Promise<void>;
 }
 
 const SemiGauge: React.FC<{
@@ -764,209 +803,887 @@ const SensorTableWidget: React.FC<{
   );
 };
 
+const ALL_WIDGETS_ID = '__all__';
+
 export const DashboardPreview: React.FC<DashboardPreviewProps> = ({
   flows,
   activeFlow,
+  dashboards,
+  dashboardsLoading,
   values,
+  canEdit,
+  canDeleteDashboard,
   onTriggerNode,
   onClearTableRows,
   onGoToCanvas,
+  onSaveDashboard,
+  onDuplicateDashboard,
+  onSetDefaultDashboard,
+  onDeleteDashboard,
 }) => {
-  const widgetNodes = flows.flatMap((flow) =>
-    flow.nodes
-      .filter(
-        (n) =>
-          n.type === 'ui_gauge' ||
-          n.type === 'ui_text' ||
-          n.type === 'ui_switch' ||
-          n.type === 'ui_chart' ||
-          n.type === 'ui_env_chart' ||
-          n.type === 'ui_table'
-      )
-      .map((node) => ({ flow, node }))
+  const [selectedDashboardId, setSelectedDashboardId] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [layoutMode, setLayoutMode] = useState<'grid' | 'table'>('grid');
+  const [modalState, setModalState] = useState<{
+    mode: 'create' | 'edit';
+    target: DashboardConfig | null;
+  } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const allWidgets = useMemo<WidgetReference[]>(
+    () =>
+      flows.flatMap((flow) =>
+        flow.nodes.filter(isDashboardWidgetNode).map((node) => ({ flow, node }))
+      ),
+    [flows]
   );
 
-  const sourceNodes = activeFlow.nodes.filter((n) => n.type === 'inject' || n.type === 'mqtt_in');
+  const widgetById = useMemo(() => {
+    const map = new Map<string, WidgetReference>();
+    allWidgets.forEach((ref) => map.set(ref.node.id, ref));
+    return map;
+  }, [allWidgets]);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>();
+    dashboards.forEach((d) => {
+      if (d.category.trim()) set.add(d.category.trim());
+    });
+    return Array.from(set);
+  }, [dashboards]);
+
+  const filteredDashboards = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return dashboards.filter((d) => {
+      if (categoryFilter !== 'all' && d.category !== categoryFilter) return false;
+      if (!q) return true;
+      return `${d.title} ${d.description} ${d.category}`.toLowerCase().includes(q);
+    });
+  }, [dashboards, search, categoryFilter]);
+
+  const selectedDashboard = useMemo(() => {
+    if (!selectedDashboardId || selectedDashboardId === ALL_WIDGETS_ID) return null;
+    return dashboards.find((d) => d.id === selectedDashboardId) ?? null;
+  }, [dashboards, selectedDashboardId]);
+
+  const isViewingAllWidgets = selectedDashboardId === ALL_WIDGETS_ID;
+  const isDetailView = isViewingAllWidgets || selectedDashboard !== null;
+
+  const displayedWidgets = useMemo<WidgetReference[]>(() => {
+    if (isViewingAllWidgets) return allWidgets;
+    if (!selectedDashboard) return [];
+    const list: WidgetReference[] = [];
+    for (const id of selectedDashboard.widgetIds) {
+      const ref = widgetById.get(id);
+      if (ref) list.push(ref);
+    }
+    return list;
+  }, [isViewingAllWidgets, selectedDashboard, allWidgets, widgetById]);
+
+  const sourceNodes = useMemo(() => {
+    const targetFlowIds = new Set<string>();
+    if (isViewingAllWidgets) {
+      flows.forEach((f) => targetFlowIds.add(f.id));
+    } else if (displayedWidgets.length > 0) {
+      displayedWidgets.forEach(({ flow }) => targetFlowIds.add(flow.id));
+    } else {
+      targetFlowIds.add(activeFlow.id);
+    }
+    const items: Array<{ flow: NRFlow; node: NRNode }> = [];
+    flows.forEach((flow) => {
+      if (!targetFlowIds.has(flow.id)) return;
+      flow.nodes.forEach((node) => {
+        if (isSensorSourceNode(node)) {
+          items.push({ flow, node });
+        }
+      });
+    });
+    return items;
+  }, [flows, activeFlow.id, displayedWidgets, isViewingAllWidgets]);
+
+  const hasStarterOnly = dashboards.some((d) => d.isLocalStarter);
+
+  async function handleModalSave(draft: {
+    id: string;
+    title: string;
+    description: string;
+    category: string;
+    widgetIds: string[];
+    isDefault: boolean;
+  }) {
+    setSaving(true);
+    try {
+      const ok = await onSaveDashboard(draft, modalState?.target ?? null);
+      if (ok) {
+        setModalState(null);
+        if (modalState?.mode === 'create') {
+          setSelectedDashboardId(draft.id);
+        }
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDuplicate(d: DashboardConfig) {
+    setBusyId(d.id);
+    try {
+      await onDuplicateDashboard(d);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSetDefault(d: DashboardConfig) {
+    setBusyId(d.id);
+    try {
+      await onSetDefaultDashboard(d);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleConfirmDelete(d: DashboardConfig) {
+    setBusyId(d.id);
+    try {
+      await onDeleteDashboard(d);
+      if (selectedDashboardId === d.id) {
+        setSelectedDashboardId(null);
+      }
+      setConfirmDeleteId(null);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  function countValidWidgets(d: DashboardConfig): number {
+    return d.widgetIds.filter((id) => widgetById.has(id)).length;
+  }
 
   return (
     <div className="flex-1 overflow-y-auto bg-[#F4F5F7]">
-      <div className="max-w-[1160px] mx-auto px-6 py-8 space-y-8">
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[#E2E5EB] pb-5">
-          <div>
-            <h1 className="text-2xl font-bold text-[#181B20] tracking-tight" style={{ textWrap: 'balance' }}>
-              داشبورد زنده جریان‌ها
-            </h1>
-            <p className="text-sm text-[#4B5563] mt-1">
-              خروجی لحظه‌ای نودهای نمایشگر (<span dir="ltr" className="font-mono text-xs">ui_gauge</span>،{' '}
-              <span dir="ltr" className="font-mono text-xs">ui_chart</span>،{' '}
-              <span dir="ltr" className="font-mono text-xs">ui_env_chart</span>،{' '}
-              <span dir="ltr" className="font-mono text-xs">ui_table</span>،{' '}
-              <span dir="ltr" className="font-mono text-xs">ui_text</span> و{' '}
-              <span dir="ltr" className="font-mono text-xs">ui_switch</span>) روی این صفحه نشان داده می‌شود.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onGoToCanvas}
-            className="px-4 py-2 text-xs font-medium bg-white border border-[#D1D5DB] rounded-md text-[#181B20] hover:bg-[#F9FAFB] transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start"
-          >
-            بازگشت به بوم جریان
-          </button>
-        </div>
-
-        {/* Quick trigger bar for active flow */}
-        {sourceNodes.length > 0 && (
-          <section className="space-y-3">
-            <div className="text-xs font-semibold text-[#374151]">
-              ارسال سریع داده به جریان «{activeFlow.label}»
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {sourceNodes.map((src) => (
-                <button
-                  key={src.id}
-                  type="button"
-                  onClick={() => onTriggerNode(activeFlow.id, src.id)}
-                  className="px-3.5 py-2 text-xs font-medium bg-white border border-[#D1D5DB] hover:border-[#991B1B] hover:text-[#991B1B] text-[#181B20] rounded-md flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+      <div className="max-w-[1160px] mx-auto px-6 py-8 space-y-6">
+        {!isDetailView ? (
+          <>
+            {/* Directory header */}
+            <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[#E2E5EB] pb-5">
+              <div>
+                <h1
+                  className="text-2xl font-bold text-[#181B20] tracking-tight"
+                  style={{ textWrap: 'balance' }}
                 >
-                  <Play className="w-3.5 h-3.5" />
-                  <span>{src.name || src.type}</span>
+                  داشبوردها
+                </h1>
+                <p className="text-sm text-[#4B5563] mt-1">
+                  لیست داشبوردهای فضای کاری را ببینید، ویجت‌های هر داشبورد را انتخاب و مرتب کنید یا داشبورد جدید بسازید.
+                </p>
+              </div>
+              <div className="flex items-center gap-2.5 self-start shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSelectedDashboardId(ALL_WIDGETS_ID)}
+                  className="px-3.5 py-2 text-xs font-medium bg-white border border-[#D1D5DB] rounded-md text-[#181B20] hover:bg-[#F9FAFB] transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>همه ویجت‌ها ({allWidgets.length})</span>
                 </button>
-              ))}
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={() => setModalState({ mode: 'create', target: null })}
+                    className="px-4 py-2 text-xs font-semibold bg-[#991B1B] hover:bg-[#7F1D1D] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>داشبورد جدید</span>
+                  </button>
+                )}
+              </div>
             </div>
-          </section>
-        )}
 
-        {widgetNodes.length === 0 ? (
-          <div className="bg-white border border-[#E2E5EB] rounded-lg p-12 text-center">
-            <div className="text-sm font-semibold text-[#181B20] mb-1">
-              هنوز هیچ نود نمایشگری در جریان‌ها وجود ندارد
-            </div>
-            <div className="text-xs text-[#6B7280] mb-4">
-              از پالت بوم جریان، یکی از نودهای عقربه، نمودار خطی، نمایش متن یا کلید وضعیت را اضافه و به جریان متصل کنید.
-            </div>
-            <button
-              type="button"
-              onClick={onGoToCanvas}
-              className="px-4 py-2 text-xs font-medium bg-[#991B1B] text-white rounded-md hover:bg-[#7F1D1D] cursor-pointer"
-            >
-              رفتن به بوم جریان
-            </button>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {widgetNodes.map(({ flow, node }) => {
-              const live = values[node.id];
-              const isChart = node.type === 'ui_chart';
-              const isEnvChart = node.type === 'ui_env_chart';
-              const isTable = node.type === 'ui_table';
+            {hasStarterOnly && (
+              <div className="text-xs text-[#4B5563] bg-white border border-[#E2E5EB] rounded-md px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  این لیست به‌صورت خودکار از گروه‌های جریان‌های فعلی ساخته شده است. با ویرایش، سنجاق کردن یا ساخت داشبورد جدید، تنظیمات در دیتابیس ذخیره می‌شوند.
+                </span>
+                {dashboardsLoading && <span className="text-[#6B7280]">در حال همگام‌سازی...</span>}
+              </div>
+            )}
 
-              return (
-                <div
-                  key={node.id}
-                  className={`bg-white border border-[#E2E5EB] rounded-lg p-5 flex flex-col justify-between gap-4 ${
-                    isTable || isEnvChart
-                      ? 'md:col-span-2 lg:col-span-3'
-                      : isChart
-                      ? 'md:col-span-2 lg:col-span-2'
-                      : ''
+            {/* Search, Category Filter & Layout Toggle */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-1 min-w-0">
+                <div className="relative w-full sm:w-72 shrink-0">
+                  <Search className="w-3.5 h-3.5 text-[#9CA3AF] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="جستجو در عنوان، توضیح یا دسته..."
+                    className="w-full pr-9 pl-8 py-2 text-xs bg-white border border-[#E2E5EB] rounded-md text-[#181B20] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#991B1B]"
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      onClick={() => setSearch('')}
+                      aria-label="پاک کردن جستجو"
+                      className="p-0.5 text-[#9CA3AF] hover:text-[#181B20] absolute left-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {categories.length > 0 && (
+                  <div className="flex items-center gap-1 p-1 bg-[#E9ECEF]/70 rounded-md overflow-x-auto max-w-full">
+                    <button
+                      type="button"
+                      onClick={() => setCategoryFilter('all')}
+                      className={`px-3 py-1.5 text-xs rounded transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        categoryFilter === 'all'
+                          ? 'bg-white text-[#181B20] font-semibold shadow-xs'
+                          : 'text-[#6B7280] hover:text-[#181B20]'
+                      }`}
+                    >
+                      همه ({dashboards.length})
+                    </button>
+                    {categories.map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setCategoryFilter(cat)}
+                        className={`px-3 py-1.5 text-xs rounded transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          categoryFilter === cat
+                            ? 'bg-white text-[#181B20] font-semibold shadow-xs'
+                            : 'text-[#6B7280] hover:text-[#181B20]'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1 p-1 bg-[#E9ECEF]/70 rounded-md self-start lg:self-auto shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setLayoutMode('grid')}
+                  aria-label="نمایش شبکه‌ای"
+                  className={`px-2.5 py-1.5 text-xs rounded flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                    layoutMode === 'grid'
+                      ? 'bg-white text-[#181B20] font-medium shadow-xs'
+                      : 'text-[#6B7280] hover:text-[#181B20]'
                   }`}
                 >
-                  <div>
-                    <div className="text-xs text-[#6B7280] flex items-center gap-1.5 mb-1">
-                      <span>{flow.label}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{node.group || 'عمومی'}</span>
-                    </div>
-                    <h2 className="text-base font-semibold text-[#181B20]">
-                      {node.label || node.name}
-                    </h2>
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>کارت</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLayoutMode('table')}
+                  aria-label="نمایش جدولی"
+                  className={`px-2.5 py-1.5 text-xs rounded flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                    layoutMode === 'table'
+                      ? 'bg-white text-[#181B20] font-medium shadow-xs'
+                      : 'text-[#6B7280] hover:text-[#181B20]'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" />
+                  <span>جدول</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Directory states */}
+            {dashboardsLoading && dashboards.length === 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {[1, 2, 3].map((i) => (
+                  <div
+                    key={i}
+                    className="h-44 bg-white border border-[#E2E5EB] rounded-lg p-5 animate-pulse space-y-3"
+                  >
+                    <div className="h-3 w-24 bg-[#E5E7EB] rounded" />
+                    <div className="h-5 w-44 bg-[#E5E7EB] rounded" />
+                    <div className="h-3 w-full bg-[#F3F4F6] rounded" />
                   </div>
+                ))}
+              </div>
+            ) : dashboards.length === 0 ? (
+              <div className="bg-white border border-[#E2E5EB] rounded-lg p-12 text-center space-y-3">
+                <div className="text-sm font-semibold text-[#181B20]">
+                  هنوز هیچ داشبوردی تعریف نشده است
+                </div>
+                <p className="text-xs text-[#6B7280] max-w-md mx-auto">
+                  اولین داشبورد خود را بسازید و ویجت‌های نمایشی جریان‌ها (عقربه، نمودار خطی، دما و رطوبت، جدول و کلید وضعیت) را در آن دسته‌بندی کنید.
+                </p>
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={() => setModalState({ mode: 'create', target: null })}
+                    className="px-4 py-2 text-xs font-semibold bg-[#991B1B] text-white rounded-md hover:bg-[#7F1D1D] cursor-pointer inline-flex items-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>ساخت اولین داشبورد</span>
+                  </button>
+                )}
+              </div>
+            ) : filteredDashboards.length === 0 ? (
+              <div className="bg-white border border-[#E2E5EB] rounded-lg p-10 text-center space-y-2">
+                <div className="text-sm font-semibold text-[#181B20]">
+                  داشبوردی مطابق با جستجو یا فیلتر پیدا نشد
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setCategoryFilter('all');
+                  }}
+                  className="text-xs font-medium text-[#991B1B] hover:underline cursor-pointer"
+                >
+                  پاک کردن فیلترها
+                </button>
+              </div>
+            ) : layoutMode === 'grid' ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {filteredDashboards.map((d) => {
+                  const widgetCount = countValidWidgets(d);
+                  const canDel = canDeleteDashboard(d);
+                  const isConfirming = confirmDeleteId === d.id;
+                  const isBusy = busyId === d.id;
 
-                  {node.type === 'ui_gauge' && (
-                    <div className="space-y-3">
-                      <SemiGauge
-                        value={typeof live?.value === 'number' ? live.value : 0}
-                        min={node.min ?? 0}
-                        max={node.max ?? 100}
-                        unit={node.unit ?? ''}
-                      />
-                      <MiniTrend
-                        history={live?.history ?? []}
-                        min={node.min ?? 0}
-                        max={node.max ?? 100}
-                      />
-                    </div>
-                  )}
-
-                  {node.type === 'ui_chart' && <SensorLineChartWidget node={node} live={live} />}
-
-                  {node.type === 'ui_env_chart' && <EnvTrendChartWidget node={node} live={live} />}
-
-                  {node.type === 'ui_table' && (
-                    <SensorTableWidget
-                      node={node}
-                      live={live}
-                      onClear={() => onClearTableRows(node.id)}
-                    />
-                  )}
-
-                  {node.type === 'ui_text' && (
-                    <div className="bg-[#F7F8FA] border border-[#E5E7EB] rounded-md p-4 min-h-[84px] flex items-center">
-                      <div className="text-sm leading-relaxed text-[#181B20] break-words w-full">
-                        {live?.value !== undefined
-                          ? typeof live.value === 'object'
-                            ? JSON.stringify(live.value)
-                            : String(live.value)
-                          : 'در انتظار دریافت اولین پیام از جریان...'}
-                      </div>
-                    </div>
-                  )}
-
-                  {node.type === 'ui_switch' && (() => {
-                    const isOn = Boolean(live?.value);
-                    return (
-                      <div className="flex items-center justify-between py-4 px-4 rounded-md border border-[#E5E7EB] bg-[#F7F8FA]">
-                        <div className="flex items-center gap-2.5">
-                          <Lightbulb
-                            className={`w-5 h-5 ${isOn ? 'text-[#D97706]' : 'text-[#9CA3AF]'}`}
-                          />
-                          <span className="text-sm font-semibold text-[#181B20]">
-                            {live === undefined
-                              ? 'نامشخص'
-                              : isOn
-                              ? node.onLabel || 'روشن'
-                              : node.offLabel || 'خاموش'}
-                          </span>
+                  return (
+                    <article
+                      key={d.id}
+                      className="bg-white border border-[#E2E5EB] rounded-lg p-5 flex flex-col justify-between gap-4 hover:border-[#CBD5E1] transition-colors"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-xs text-[#6B7280]">
+                          <div className="flex items-center gap-1.5 min-w-0 truncate">
+                            <span className="truncate">{d.category || 'عمومی'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums shrink-0">
+                              {widgetCount} ویجت
+                            </span>
+                            {d.isDefault && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-[#991B1B] font-medium shrink-0">
+                                  پیش‌فرض
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          {d.isLocalStarter && (
+                            <span className="text-[11px] text-[#9CA3AF] shrink-0">اولیه</span>
+                          )}
                         </div>
-                        <span
-                          className={`text-xs font-medium ${
-                            live === undefined
-                              ? 'text-[#6B7280]'
-                              : isOn
-                              ? 'text-[#15803D]'
-                              : 'text-[#6B7280]'
-                          }`}
-                        >
-                          {live === undefined ? 'منتظر رویداد' : isOn ? 'فعال' : 'غیرفعال'}
+
+                        <h2 className="text-base font-semibold text-[#181B20] truncate">
+                          {d.title}
+                        </h2>
+
+                        <p className="text-xs text-[#6B7280] leading-relaxed line-clamp-2 min-h-[38px]">
+                          {d.description || 'بدون توضیحات'}
+                        </p>
+                      </div>
+
+                      {isConfirming ? (
+                        <div className="pt-3 border-t border-[#F1F3F5] flex items-center justify-between gap-2">
+                          <span className="text-xs text-[#991B1B] font-medium">
+                            حذف شود؟
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleConfirmDelete(d)}
+                              className="px-2.5 py-1 text-xs font-semibold bg-[#DC2626] hover:bg-[#B91C1C] text-white rounded cursor-pointer disabled:opacity-50"
+                            >
+                              {isBusy ? '...' : 'تأیید حذف'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-2.5 py-1 text-xs text-[#4B5563] hover:bg-[#F3F4F6] rounded cursor-pointer"
+                            >
+                              انصراف
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="pt-3 border-t border-[#F1F3F5] flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedDashboardId(d.id)}
+                            className="px-3 py-1.5 text-xs font-semibold bg-[#181B20] hover:bg-[#2D333D] text-white rounded-md transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>مشاهده</span>
+                          </button>
+
+                          {canEdit && (
+                            <div className="flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setModalState({ mode: 'edit', target: d })}
+                                title="ویرایش و مدیریت ویجت‌ها"
+                                className="p-1.5 text-[#6B7280] hover:text-[#181B20] hover:bg-[#F3F4F6] rounded cursor-pointer disabled:opacity-40"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleDuplicate(d)}
+                                title="ایجاد کپی"
+                                className="p-1.5 text-[#6B7280] hover:text-[#181B20] hover:bg-[#F3F4F6] rounded cursor-pointer disabled:opacity-40"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy || (d.isDefault && !d.isLocalStarter)}
+                                onClick={() => void handleSetDefault(d)}
+                                title={d.isDefault ? 'داشبورد پیش‌فرض' : 'تنظیم به‌عنوان پیش‌فرض'}
+                                className={`p-1.5 rounded cursor-pointer disabled:cursor-default ${
+                                  d.isDefault
+                                    ? 'text-[#D97706]'
+                                    : 'text-[#6B7280] hover:text-[#D97706] hover:bg-[#F3F4F6]'
+                                }`}
+                              >
+                                <Star
+                                  className="w-3.5 h-3.5"
+                                  fill={d.isDefault ? 'currentColor' : 'none'}
+                                />
+                              </button>
+                              {canDel && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setConfirmDeleteId(d.id)}
+                                  title="حذف داشبورد"
+                                  className="p-1.5 text-[#6B7280] hover:text-[#DC2626] hover:bg-[#FEF2F2] rounded cursor-pointer disabled:opacity-40"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="bg-white border border-[#E2E5EB] rounded-lg overflow-x-auto">
+                <table className="w-full text-right border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#FAFAFB] border-b border-[#E2E5EB] text-[#6B7280]">
+                      <th className="py-3 px-4 font-medium whitespace-nowrap">عنوان داشبورد</th>
+                      <th className="py-3 px-4 font-medium whitespace-nowrap">دسته‌بندی</th>
+                      <th className="py-3 px-4 font-medium whitespace-nowrap">تعداد ویجت</th>
+                      <th className="py-3 px-4 font-medium whitespace-nowrap">وضعیت</th>
+                      <th className="py-3 px-4 font-medium whitespace-nowrap text-left">عملیات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EEF0F3]">
+                    {filteredDashboards.map((d) => {
+                      const widgetCount = countValidWidgets(d);
+                      const canDel = canDeleteDashboard(d);
+                      const isConfirming = confirmDeleteId === d.id;
+                      const isBusy = busyId === d.id;
+
+                      return (
+                        <tr key={d.id} className="hover:bg-[#FAFAFB]">
+                          <td className="py-3 px-4 min-w-[220px]">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedDashboardId(d.id)}
+                              className="font-semibold text-[#181B20] hover:text-[#991B1B] cursor-pointer text-right block"
+                            >
+                              {d.title}
+                            </button>
+                            {d.description && (
+                              <div className="text-[11px] text-[#6B7280] mt-0.5 truncate max-w-[360px]">
+                                {d.description}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-[#4B5563] whitespace-nowrap">
+                            {d.category || 'عمومی'}
+                          </td>
+                          <td className="py-3 px-4 font-mono tabular-nums text-[#181B20] whitespace-nowrap">
+                            {widgetCount}
+                          </td>
+                          <td className="py-3 px-4 text-[#6B7280] whitespace-nowrap">
+                            {d.isDefault ? (
+                              <span className="text-[#991B1B] font-medium">پیش‌فرض</span>
+                            ) : d.isLocalStarter ? (
+                              <span>اولیه</span>
+                            ) : (
+                              <span>ذخیره‌شده</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap text-left">
+                            {isConfirming ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleConfirmDelete(d)}
+                                  className="px-2.5 py-1 text-xs font-semibold bg-[#DC2626] text-white rounded cursor-pointer"
+                                >
+                                  تأیید حذف
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-2 py-1 text-xs text-[#4B5563] hover:bg-[#F3F4F6] rounded cursor-pointer"
+                                >
+                                  انصراف
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedDashboardId(d.id)}
+                                  className="px-2.5 py-1 text-xs font-medium text-[#181B20] bg-[#F3F4F6] hover:bg-[#E5E7EB] rounded cursor-pointer"
+                                >
+                                  مشاهده
+                                </button>
+                                {canEdit && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => setModalState({ mode: 'edit', target: d })}
+                                      title="ویرایش"
+                                      className="p-1.5 text-[#6B7280] hover:text-[#181B20] hover:bg-[#F3F4F6] rounded cursor-pointer"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => void handleDuplicate(d)}
+                                      title="کپی"
+                                      className="p-1.5 text-[#6B7280] hover:text-[#181B20] hover:bg-[#F3F4F6] rounded cursor-pointer"
+                                    >
+                                      <Copy className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy || (d.isDefault && !d.isLocalStarter)}
+                                      onClick={() => void handleSetDefault(d)}
+                                      title="تنظیم به‌عنوان پیش‌فرض"
+                                      className={`p-1.5 rounded cursor-pointer ${
+                                        d.isDefault
+                                          ? 'text-[#D97706]'
+                                          : 'text-[#6B7280] hover:text-[#D97706] hover:bg-[#F3F4F6]'
+                                      }`}
+                                    >
+                                      <Star
+                                        className="w-3.5 h-3.5"
+                                        fill={d.isDefault ? 'currentColor' : 'none'}
+                                      />
+                                    </button>
+                                    {canDel && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => setConfirmDeleteId(d.id)}
+                                        title="حذف"
+                                        className="p-1.5 text-[#6B7280] hover:text-[#DC2626] hover:bg-[#FEF2F2] rounded cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            {/* Live Dashboard Detail Header */}
+            <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[#E2E5EB] pb-5">
+              <div className="space-y-1.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setSelectedDashboardId(null)}
+                  className="text-xs font-medium text-[#6B7280] hover:text-[#991B1B] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <ArrowRight className="w-3.5 h-3.5" />
+                  <span>بازگشت به لیست داشبوردها</span>
+                </button>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#6B7280]">
+                  <h1 className="text-2xl font-bold text-[#181B20] tracking-tight truncate">
+                    {isViewingAllWidgets ? 'همه ویجت‌های داشبورد' : selectedDashboard?.title}
+                  </h1>
+                  {!isViewingAllWidgets && selectedDashboard && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{selectedDashboard.category || 'عمومی'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">
+                        {displayedWidgets.length} ویجت
+                      </span>
+                      {selectedDashboard.isDefault && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-[#991B1B] font-medium">پیش‌فرض</span>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+                <p className="text-sm text-[#4B5563]">
+                  {isViewingAllWidgets
+                    ? 'نمایش یکجای تمام نودهای نمایشگر در جریان‌های فضای کاری.'
+                    : selectedDashboard?.description ||
+                      'خروجی لحظه‌ای ویجت‌های انتخاب‌شده در این داشبورد.'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0 self-start md:self-end">
+                <select
+                  value={selectedDashboardId ?? ALL_WIDGETS_ID}
+                  onChange={(e) => setSelectedDashboardId(e.target.value)}
+                  aria-label="تعویض سریع داشبورد"
+                  className="px-3 py-2 text-xs bg-white border border-[#D1D5DB] rounded-md text-[#181B20] focus:outline-none focus:border-[#991B1B]"
+                >
+                  {dashboards.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.title}
+                    </option>
+                  ))}
+                  <option value={ALL_WIDGETS_ID}>همه ویجت‌ها</option>
+                </select>
+
+                {canEdit && selectedDashboard && (
+                  <button
+                    type="button"
+                    onClick={() => setModalState({ mode: 'edit', target: selectedDashboard })}
+                    className="px-3.5 py-2 text-xs font-medium bg-white border border-[#D1D5DB] rounded-md text-[#181B20] hover:bg-[#F9FAFB] transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>مدیریت ویجت‌ها</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onGoToCanvas}
+                  className="px-3.5 py-2 text-xs font-medium bg-white border border-[#D1D5DB] rounded-md text-[#181B20] hover:bg-[#F9FAFB] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  بوم جریان
+                </button>
+              </div>
+            </div>
+
+            {/* Quick trigger bar for related flows */}
+            {sourceNodes.length > 0 && (
+              <section className="space-y-2.5">
+                <div className="text-xs font-semibold text-[#374151]">
+                  ارسال سریع داده به جریان‌های مرتبط
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {sourceNodes.map(({ flow, node: src }) => (
+                    <button
+                      key={`${flow.id}-${src.id}`}
+                      type="button"
+                      onClick={() => onTriggerNode(flow.id, src.id)}
+                      className="px-3.5 py-2 text-xs font-medium bg-white border border-[#D1D5DB] hover:border-[#991B1B] hover:text-[#991B1B] text-[#181B20] rounded-md flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>{src.name || src.type}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {displayedWidgets.length === 0 ? (
+              <div className="bg-white border border-[#E2E5EB] rounded-lg p-12 text-center space-y-3">
+                <div className="text-sm font-semibold text-[#181B20]">
+                  {isViewingAllWidgets
+                    ? 'هنوز هیچ نود نمایشگری در جریان‌ها وجود ندارد'
+                    : 'هیچ ویجتی به این داشبورد اضافه نشده است'}
+                </div>
+                <div className="text-xs text-[#6B7280] max-w-md mx-auto">
+                  {isViewingAllWidgets
+                    ? 'از پالت بوم جریان، یکی از نودهای عقربه، نمودار خطی، دما و رطوبت، جدول، نمایش متن یا کلید وضعیت را اضافه کنید.'
+                    : 'با کلیک روی دکمه مدیریت ویجت‌ها می‌توانید نودهای نمایشگر مورد نظر خود را به این داشبورد متصل و مرتب کنید.'}
+                </div>
+                {!isViewingAllWidgets && selectedDashboard && canEdit ? (
+                  <button
+                    type="button"
+                    onClick={() => setModalState({ mode: 'edit', target: selectedDashboard })}
+                    className="px-4 py-2 text-xs font-semibold bg-[#991B1B] text-white rounded-md hover:bg-[#7F1D1D] cursor-pointer"
+                  >
+                    افزودن ویجت به داشبورد
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onGoToCanvas}
+                    className="px-4 py-2 text-xs font-semibold bg-[#991B1B] text-white rounded-md hover:bg-[#7F1D1D] cursor-pointer"
+                  >
+                    رفتن به بوم جریان
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                {displayedWidgets.map(({ flow, node }) => {
+                  const live = values[node.id];
+                  const isChart = node.type === 'ui_chart';
+                  const isEnvChart = node.type === 'ui_env_chart';
+                  const isTable = node.type === 'ui_table';
+
+                  return (
+                    <div
+                      key={node.id}
+                      className={`bg-white border border-[#E2E5EB] rounded-lg p-5 flex flex-col justify-between gap-4 ${
+                        isTable || isEnvChart
+                          ? 'md:col-span-2 lg:col-span-3'
+                          : isChart
+                          ? 'md:col-span-2 lg:col-span-2'
+                          : ''
+                      }`}
+                    >
+                      <div>
+                        <div className="text-xs text-[#6B7280] flex items-center gap-1.5 mb-1">
+                          <span>{flow.label}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{node.group || 'عمومی'}</span>
+                        </div>
+                        <h2 className="text-base font-semibold text-[#181B20]">
+                          {node.label || node.name}
+                        </h2>
+                      </div>
+
+                      {node.type === 'ui_gauge' && (
+                        <div className="space-y-3">
+                          <SemiGauge
+                            value={typeof live?.value === 'number' ? live.value : 0}
+                            min={node.min ?? 0}
+                            max={node.max ?? 100}
+                            unit={node.unit ?? ''}
+                          />
+                          <MiniTrend
+                            history={live?.history ?? []}
+                            min={node.min ?? 0}
+                            max={node.max ?? 100}
+                          />
+                        </div>
+                      )}
+
+                      {node.type === 'ui_chart' && <SensorLineChartWidget node={node} live={live} />}
+
+                      {node.type === 'ui_env_chart' && (
+                        <EnvTrendChartWidget node={node} live={live} />
+                      )}
+
+                      {node.type === 'ui_table' && (
+                        <SensorTableWidget
+                          node={node}
+                          live={live}
+                          onClear={() => onClearTableRows(node.id)}
+                        />
+                      )}
+
+                      {node.type === 'ui_text' && (
+                        <div className="bg-[#F7F8FA] border border-[#E5E7EB] rounded-md p-4 min-h-[84px] flex items-center">
+                          <div className="text-sm leading-relaxed text-[#181B20] break-words w-full">
+                            {live?.value !== undefined
+                              ? typeof live.value === 'object'
+                                ? JSON.stringify(live.value)
+                                : String(live.value)
+                              : 'در انتظار دریافت اولین پیام از جریان...'}
+                          </div>
+                        </div>
+                      )}
+
+                      {node.type === 'ui_switch' &&
+                        (() => {
+                          const isOn = Boolean(live?.value);
+                          return (
+                            <div className="flex items-center justify-between py-4 px-4 rounded-md border border-[#E5E7EB] bg-[#F7F8FA]">
+                              <div className="flex items-center gap-2.5">
+                                <Lightbulb
+                                  className={`w-5 h-5 ${
+                                    isOn ? 'text-[#D97706]' : 'text-[#9CA3AF]'
+                                  }`}
+                                />
+                                <span className="text-sm font-semibold text-[#181B20]">
+                                  {live === undefined
+                                    ? 'نامشخص'
+                                    : isOn
+                                    ? node.onLabel || 'روشن'
+                                    : node.offLabel || 'خاموش'}
+                                </span>
+                              </div>
+                              <span
+                                className={`text-xs font-medium ${
+                                  live === undefined
+                                    ? 'text-[#6B7280]'
+                                    : isOn
+                                    ? 'text-[#15803D]'
+                                    : 'text-[#6B7280]'
+                                }`}
+                              >
+                                {live === undefined ? 'منتظر رویداد' : isOn ? 'فعال' : 'غیرفعال'}
+                              </span>
+                            </div>
+                          );
+                        })()}
+
+                      <div className="flex items-center justify-between text-[11px] text-[#6B7280] pt-3 border-t border-[#F1F3F5]">
+                        <span dir="ltr" className="font-mono">
+                          {node.type}
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          {live?.updatedAt ? `به‌روزرسانی ${live.updatedAt}` : 'بدون داده'}
                         </span>
                       </div>
-                    );
-                  })()}
-
-                  <div className="flex items-center justify-between text-[11px] text-[#6B7280] pt-3 border-t border-[#F1F3F5]">
-                    <span dir="ltr" className="font-mono">
-                      {node.type}
-                    </span>
-                    <span className="font-mono tabular-nums">
-                      {live?.updatedAt ? `به‌روزرسانی ${live.updatedAt}` : 'بدون داده'}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
       </div>
+
+      {modalState && canEdit && (
+        <DashboardManagerModal
+          mode={modalState.mode}
+          initial={modalState.target}
+          availableWidgets={allWidgets}
+          saving={saving}
+          onClose={() => {
+            if (!saving) setModalState(null);
+          }}
+          onSave={handleModalSave}
+        />
+      )}
     </div>
   );
 };

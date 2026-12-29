@@ -13,7 +13,7 @@ import {
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import type { NRFlow, NRNode } from '../types/nodered';
+import type { DashboardConfig, NRFlow, NRNode } from '../types/nodered';
 
 export type UserRole = 'admin' | 'editor' | 'viewer';
 
@@ -69,6 +69,7 @@ function serializeNodesForFirestore(nodes: NRNode[]): Array<Record<string, unkno
     if (n.mqttTopic !== undefined) clean.mqttTopic = n.mqttTopic;
     if (n.broker !== undefined) clean.broker = n.broker;
     if (n.func !== undefined) clean.func = n.func;
+    if (n.setupFunc !== undefined) clean.setupFunc = String(n.setupFunc).slice(0, 8000);
     if (n.outputs !== undefined) clean.outputs = n.outputs;
     if (n.property !== undefined) clean.property = n.property;
     if (n.rules !== undefined) clean.rules = n.rules;
@@ -86,6 +87,25 @@ function serializeNodesForFirestore(nodes: NRNode[]): Array<Record<string, unkno
     if (n.maxPoints !== undefined) clean.maxPoints = n.maxPoints;
     if (n.chartColor !== undefined) clean.chartColor = n.chartColor;
     if (n.maxRows !== undefined) clean.maxRows = n.maxRows;
+    if (n.noiseEnabled !== undefined) clean.noiseEnabled = Boolean(n.noiseEnabled);
+    if (n.noiseStdDev !== undefined && Number.isFinite(n.noiseStdDev)) {
+      clean.noiseStdDev = Math.max(0, Math.min(100, Number(n.noiseStdDev)));
+    }
+    if (n.noiseDistribution === 'uniform' || n.noiseDistribution === 'gaussian') {
+      clean.noiseDistribution = n.noiseDistribution;
+    }
+    if (n.noiseFields !== undefined) clean.noiseFields = String(n.noiseFields).slice(0, 200);
+    if (n.errorRatePct !== undefined && Number.isFinite(n.errorRatePct)) {
+      clean.errorRatePct = Math.max(0, Math.min(100, Number(n.errorRatePct)));
+    }
+    if (
+      n.errorMode === 'drop' ||
+      n.errorMode === 'null' ||
+      n.errorMode === 'spike' ||
+      n.errorMode === 'corrupt'
+    ) {
+      clean.errorMode = n.errorMode;
+    }
     return clean;
   });
 }
@@ -327,5 +347,186 @@ export async function deleteFlowFromFirestore(flowId: string): Promise<void> {
     await deleteDoc(doc(db, 'flows', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, flowPath);
+  }
+}
+
+export const DASHBOARD_LIMITS = {
+  TITLE_MAX: 120,
+  DESCRIPTION_MAX: 500,
+  CATEGORY_MAX: 80,
+  WIDGET_IDS_MAX: 50,
+  WIDGET_ID_MAX: 128,
+} as const;
+
+export const DASHBOARD_CATEGORIES = [
+  'پایش محیط',
+  'اینترنت اشیا',
+  'فروش و گزارش',
+  'اتوماسیون',
+  'عمومی',
+] as const;
+
+function sanitizeWidgetIds(ids: string[]): string[] {
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const raw of ids) {
+    const trimmed = String(raw ?? '').trim().slice(0, DASHBOARD_LIMITS.WIDGET_ID_MAX);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    clean.push(trimmed);
+    if (clean.length >= DASHBOARD_LIMITS.WIDGET_IDS_MAX) break;
+  }
+  return clean;
+}
+
+export async function loadDashboardsFromFirestore(): Promise<DashboardConfig[]> {
+  const path = 'dashboards';
+  try {
+    const q = query(collection(db, path), limit(50));
+    const snap = await getDocs(q);
+    const items = snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const rawWidgetIds = Array.isArray(data.widgetIds) ? data.widgetIds.map(String) : [];
+      return {
+        id: d.id,
+        title: String(data.title || 'داشبورد بدون نام'),
+        description: String(data.description || ''),
+        category: String(data.category || 'عمومی'),
+        widgetIds: sanitizeWidgetIds(rawWidgetIds),
+        isDefault: Boolean(data.isDefault),
+        ownerId: typeof data.ownerId === 'string' ? data.ownerId : undefined,
+        updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
+        createdAt: data.createdAt,
+        updatedAt: data.updatedAt,
+        isLocalStarter: false,
+      };
+    });
+    return items.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveDashboardToFirestore(
+  dashboard: DashboardConfig,
+  actorUid: string
+): Promise<DashboardConfig> {
+  const safeId = sanitizeId(dashboard.id);
+  const path = `dashboards/${safeId}`;
+  const dashRef = doc(db, 'dashboards', safeId);
+
+  const title = (dashboard.title || 'داشبورد جدید').trim().slice(0, DASHBOARD_LIMITS.TITLE_MAX);
+  const description = (dashboard.description || '').trim().slice(0, DASHBOARD_LIMITS.DESCRIPTION_MAX);
+  const category = (dashboard.category || 'عمومی').trim().slice(0, DASHBOARD_LIMITS.CATEGORY_MAX) || 'عمومی';
+  const widgetIds = sanitizeWidgetIds(dashboard.widgetIds);
+  const isDefault = Boolean(dashboard.isDefault);
+
+  try {
+    const existingSnap = await getDoc(dashRef);
+    if (!existingSnap.exists()) {
+      await setDoc(dashRef, {
+        id: safeId,
+        title,
+        description,
+        category,
+        widgetIds,
+        isDefault,
+        ownerId: actorUid,
+        updatedBy: actorUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        ...dashboard,
+        id: safeId,
+        title,
+        description,
+        category,
+        widgetIds,
+        isDefault,
+        ownerId: actorUid,
+        updatedBy: actorUid,
+        isLocalStarter: false,
+      };
+    }
+
+    await updateDoc(dashRef, {
+      title,
+      description,
+      category,
+      widgetIds,
+      isDefault,
+      updatedBy: actorUid,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      ...dashboard,
+      id: safeId,
+      title,
+      description,
+      category,
+      widgetIds,
+      isDefault,
+      updatedBy: actorUid,
+      isLocalStarter: false,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function setDefaultDashboardInFirestore(
+  targetDashboard: DashboardConfig,
+  allPersistedDashboards: DashboardConfig[],
+  actorUid: string
+): Promise<void> {
+  const safeTargetId = sanitizeId(targetDashboard.id);
+  const targetPath = `dashboards/${safeTargetId}`;
+  try {
+    const batch = writeBatch(db);
+    for (const d of allPersistedDashboards) {
+      if (d.isLocalStarter || d.id === safeTargetId || !d.isDefault) continue;
+      batch.update(doc(db, 'dashboards', sanitizeId(d.id)), {
+        isDefault: false,
+        updatedBy: actorUid,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const targetRef = doc(db, 'dashboards', safeTargetId);
+    if (targetDashboard.isLocalStarter) {
+      batch.set(targetRef, {
+        id: safeTargetId,
+        title: (targetDashboard.title || 'داشبورد جدید').trim().slice(0, DASHBOARD_LIMITS.TITLE_MAX),
+        description: (targetDashboard.description || '').trim().slice(0, DASHBOARD_LIMITS.DESCRIPTION_MAX),
+        category: (targetDashboard.category || 'عمومی').trim().slice(0, DASHBOARD_LIMITS.CATEGORY_MAX) || 'عمومی',
+        widgetIds: sanitizeWidgetIds(targetDashboard.widgetIds),
+        isDefault: true,
+        ownerId: actorUid,
+        updatedBy: actorUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.update(targetRef, {
+        isDefault: true,
+        updatedBy: actorUid,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, targetPath);
+  }
+}
+
+export async function deleteDashboardFromFirestore(dashboardId: string): Promise<void> {
+  const safeId = sanitizeId(dashboardId);
+  const path = `dashboards/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'dashboards', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

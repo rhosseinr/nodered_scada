@@ -13,20 +13,27 @@ import { NODE_CATALOG } from './data/nodeCatalog';
 import { SAMPLE_FLOWS } from './data/sampleFlows';
 import { triggerNodeMessage } from './engine/flowEngine';
 import {
+  deleteDashboardFromFirestore,
   deleteFlowFromFirestore,
+  loadDashboardsFromFirestore,
   loadFlowsFromFirestore,
   ROLE_LABELS,
+  saveDashboardToFirestore,
   saveFlowToFirestore,
+  setDefaultDashboardInFirestore,
   type StoredFlow,
 } from './services/firestoreService';
-import type {
-  DashboardValue,
-  DebugEntry,
-  NRFlow,
-  NRNode,
-  NRNodeType,
-  NodeRuntimeStatus,
-  WirePulse,
+import {
+  isDashboardWidgetNode,
+  isSensorSourceNode,
+  type DashboardConfig,
+  type DashboardValue,
+  type DebugEntry,
+  type NRFlow,
+  type NRNode,
+  type NRNodeType,
+  type NodeRuntimeStatus,
+  type WirePulse,
 } from './types/nodered';
 
 type AppView = 'editor' | 'dashboard' | 'access' | 'guide';
@@ -35,11 +42,47 @@ function cloneSampleFlows(): StoredFlow[] {
   return JSON.parse(JSON.stringify(SAMPLE_FLOWS)) as StoredFlow[];
 }
 
+function slugifyDashboardId(seed: string, idx: number): string {
+  const ascii = seed
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return ascii ? `starter-${ascii}` : `starter-dashboard-${idx + 1}`;
+}
+
+function deriveStarterDashboards(flows: NRFlow[]): DashboardConfig[] {
+  const groups = new Map<string, { widgetIds: string[]; flowLabels: Set<string> }>();
+  for (const flow of flows) {
+    for (const node of flow.nodes) {
+      if (!isDashboardWidgetNode(node)) continue;
+      const groupName = (node.group || 'عمومی').trim() || 'عمومی';
+      const entry = groups.get(groupName) ?? { widgetIds: [], flowLabels: new Set<string>() };
+      entry.widgetIds.push(node.id);
+      entry.flowLabels.add(flow.label);
+      groups.set(groupName, entry);
+    }
+  }
+
+  return Array.from(groups.entries()).map(([groupName, info], idx) => ({
+    id: slugifyDashboardId(groupName, idx),
+    title: `داشبورد ${groupName}`,
+    description: `شامل ویجت‌های مرتبط با ${Array.from(info.flowLabels).join('، ')}`,
+    category: groupName,
+    widgetIds: info.widgetIds.slice(0, 50),
+    isDefault: idx === 0,
+    isLocalStarter: true,
+  }));
+}
+
 export default function App() {
   const { firebaseUser, profile, authReady, role, canEdit, isAdmin, logout } = useAuth();
 
   const [flows, setFlows] = useState<StoredFlow[]>(cloneSampleFlows);
   const [flowsLoading, setFlowsLoading] = useState(false);
+  const [dashboards, setDashboards] = useState<DashboardConfig[]>([]);
+  const [dashboardsLoading, setDashboardsLoading] = useState(false);
+  const [dashboardsSynced, setDashboardsSynced] = useState(false);
   const [activeFlowId, setActiveFlowId] = useState<string>(SAMPLE_FLOWS[0].id);
   const [view, setView] = useState<AppView>('editor');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -119,6 +162,38 @@ export default function App() {
     };
   }, [authReady, firebaseUser, profile, showToast]);
 
+  // Load managed dashboards from Firestore once user profile is ready
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !profile) return;
+    let cancelled = false;
+    setDashboardsLoading(true);
+    void loadDashboardsFromFirestore()
+      .then((remote) => {
+        if (cancelled) return;
+        if (remote.length > 0) {
+          setDashboards(remote);
+          setDashboardsSynced(true);
+        } else {
+          setDashboards(deriveStarterDashboards(flowsRef.current));
+          setDashboardsSynced(false);
+        }
+      })
+      .catch((err) => {
+        console.error('Could not load dashboards from Firestore:', err);
+        if (!cancelled) {
+          setDashboards(deriveStarterDashboards(flowsRef.current));
+          setDashboardsSynced(false);
+          showToast('بارگذاری داشبوردها از دیتابیس انجام نشد؛ لیست اولیه نمایش داده شد');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDashboardsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, firebaseUser, profile, showToast]);
+
   const executeNode = useCallback((flowId: string, nodeId: string) => {
     const targetFlow = flowsRef.current.find((f) => f.id === flowId);
     if (!targetFlow) return;
@@ -192,7 +267,7 @@ export default function App() {
     if (!authReady || !firebaseUser || !activeFlow) return;
     const intervals: number[] = [];
     for (const node of activeFlow.nodes) {
-      if (node.type === 'inject' && node.repeatSec && node.repeatSec > 0) {
+      if (isSensorSourceNode(node) && node.repeatSec && node.repeatSec > 0) {
         const ms = Math.max(1000, node.repeatSec * 1000);
         const intervalId = window.setInterval(() => {
           executeNode(activeFlow.id, node.id);
@@ -444,6 +519,137 @@ export default function App() {
     showToast(`جریان «${nextFlow.label}» بارگذاری شد`);
   }
 
+  function canDeleteDashboard(dashboard: DashboardConfig): boolean {
+    if (isAdmin) return true;
+    if (dashboard.isLocalStarter && canEdit) return true;
+    if (role === 'editor' && dashboard.ownerId === firebaseUser?.uid) return true;
+    return false;
+  }
+
+  async function handleSaveDashboard(
+    draft: {
+      id: string;
+      title: string;
+      description: string;
+      category: string;
+      widgetIds: string[];
+      isDefault: boolean;
+    },
+    existing?: DashboardConfig | null
+  ): Promise<boolean> {
+    if (!canEdit || !firebaseUser) {
+      showToast('نقش شما مجوز مدیریت داشبوردها را ندارد');
+      return false;
+    }
+
+    const base: DashboardConfig = {
+      id: draft.id,
+      title: draft.title,
+      description: draft.description,
+      category: draft.category,
+      widgetIds: draft.widgetIds,
+      isDefault: draft.isDefault,
+      ownerId: existing?.ownerId ?? firebaseUser.uid,
+      updatedBy: firebaseUser.uid,
+      isLocalStarter: existing?.isLocalStarter ?? false,
+    };
+
+    try {
+      const saved = await saveDashboardToFirestore(base, firebaseUser.uid);
+
+      if (draft.isDefault) {
+        await setDefaultDashboardInFirestore(saved, dashboards, firebaseUser.uid);
+      }
+
+      setDashboards((prev) => {
+        const existsInList = prev.some((d) => d.id === saved.id);
+        let next = existsInList
+          ? prev.map((d) => (d.id === saved.id ? { ...saved, isLocalStarter: false } : d))
+          : [...prev, { ...saved, isLocalStarter: false }];
+
+        if (draft.isDefault) {
+          next = next.map((d) =>
+            d.id === saved.id ? { ...d, isDefault: true } : { ...d, isDefault: false }
+          );
+        }
+
+        // Keep remaining unsaved starter items intact unless this was the first persisted save replacing a starter
+        return [...next].sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+      });
+      setDashboardsSynced(true);
+      showToast(existing ? 'تغییرات داشبورد ذخیره شد' : 'داشبورد جدید ساخته شد');
+      return true;
+    } catch {
+      showToast('ذخیره داشبورد انجام نشد؛ سطح دسترسی خود را بررسی کنید');
+      return false;
+    }
+  }
+
+  async function handleDuplicateDashboard(source: DashboardConfig) {
+    if (!canEdit || !firebaseUser) {
+      showToast('نقش شما مجوز کپی کردن داشبورد را ندارد');
+      return;
+    }
+    const copyId = `dash-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`;
+    const copyDraft: DashboardConfig = {
+      id: copyId,
+      title: `${source.title} (کپی)`.slice(0, 120),
+      description: source.description,
+      category: source.category,
+      widgetIds: [...source.widgetIds],
+      isDefault: false,
+    };
+    try {
+      const saved = await saveDashboardToFirestore(copyDraft, firebaseUser.uid);
+      setDashboards((prev) => [...prev, saved]);
+      setDashboardsSynced(true);
+      showToast(`کپی «${saved.title}» ساخته شد`);
+    } catch {
+      showToast('ایجاد کپی داشبورد انجام نشد');
+    }
+  }
+
+  async function handleSetDefaultDashboard(target: DashboardConfig) {
+    if (!canEdit || !firebaseUser) {
+      showToast('نقش شما مجوز تغییر داشبورد پیش‌فرض را ندارد');
+      return;
+    }
+    try {
+      await setDefaultDashboardInFirestore(target, dashboards, firebaseUser.uid);
+      setDashboards((prev) =>
+        prev
+          .map((d) => ({
+            ...d,
+            isDefault: d.id === target.id,
+            isLocalStarter: d.id === target.id ? false : d.isLocalStarter,
+            ownerId: d.id === target.id ? d.ownerId ?? firebaseUser.uid : d.ownerId,
+          }))
+          .sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
+      );
+      setDashboardsSynced(true);
+      showToast(`«${target.title}» به‌عنوان داشبورد پیش‌فرض تنظیم شد`);
+    } catch {
+      showToast('تغییر داشبورد پیش‌فرض انجام نشد');
+    }
+  }
+
+  async function handleDeleteDashboard(target: DashboardConfig) {
+    if (!canDeleteDashboard(target)) {
+      showToast('شما مجوز حذف این داشبورد را ندارید');
+      return;
+    }
+    if (!target.isLocalStarter && dashboardsSynced) {
+      try {
+        await deleteDashboardFromFirestore(target.id);
+      } catch {
+        showToast('حذف داشبورد از دیتابیس انجام نشد');
+        return;
+      }
+    }
+    setDashboards((prev) => prev.filter((d) => d.id !== target.id));
+    showToast(`داشبورد «${target.title}» حذف شد`);
+  }
+
   // Auth Readiness Gate
   if (!authReady) {
     return (
@@ -479,7 +685,7 @@ export default function App() {
           {(
             [
               { id: 'editor', label: 'بوم جریان' },
-              { id: 'dashboard', label: 'داشبورد' },
+              { id: 'dashboard', label: 'داشبوردها' },
               { id: 'access', label: 'دسترسی' },
               { id: 'guide', label: 'راهنما' },
             ] as const
@@ -583,7 +789,7 @@ export default function App() {
           </div>
         ) : (
           <div className="py-2.5 text-xs text-[#6B7280] whitespace-nowrap">
-            {view === 'dashboard' && 'پیش‌نمایش زنده خروجی ویجت‌های داشبورد'}
+            {view === 'dashboard' && 'لیست و مدیریت داشبوردهای فضای کاری'}
             {view === 'access' && 'مدیریت نقش‌ها و سطح دسترسی کاربران'}
             {view === 'guide' && 'راهنمای سریع کار با Node-RED'}
           </div>
@@ -667,7 +873,11 @@ export default function App() {
         <DashboardPreview
           flows={flows}
           activeFlow={activeFlow}
+          dashboards={dashboards}
+          dashboardsLoading={dashboardsLoading}
           values={dashboardValues}
+          canEdit={canEdit}
+          canDeleteDashboard={canDeleteDashboard}
           onTriggerNode={(flowId, nodeId) => executeNode(flowId, nodeId)}
           onClearTableRows={(nodeId) =>
             setDashboardValues((prev) => {
@@ -677,6 +887,10 @@ export default function App() {
             })
           }
           onGoToCanvas={() => setView('editor')}
+          onSaveDashboard={handleSaveDashboard}
+          onDuplicateDashboard={handleDuplicateDashboard}
+          onSetDefaultDashboard={handleSetDefaultDashboard}
+          onDeleteDashboard={handleDeleteDashboard}
         />
       )}
 

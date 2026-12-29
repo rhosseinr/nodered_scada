@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Braces,
   Clock,
   Code2,
+  Cpu,
   FileCode2,
   Gauge,
   GitBranch,
@@ -29,6 +31,8 @@ export function getNodeIcon(type: NRNodeType, className = 'w-4 h-4') {
       return <Terminal className={className} />;
     case 'function':
       return <Code2 className={className} />;
+    case 'custom_function':
+      return <Braces className={className} />;
     case 'switch':
       return <GitBranch className={className} />;
     case 'change':
@@ -39,6 +43,8 @@ export function getNodeIcon(type: NRNodeType, className = 'w-4 h-4') {
       return <Clock className={className} />;
     case 'mqtt_in':
       return <Radio className={className} />;
+    case 'sensor_sim':
+      return <Cpu className={className} />;
     case 'ui_gauge':
       return <Gauge className={className} />;
     case 'ui_text':
@@ -67,7 +73,7 @@ const CATEGORY_SHORT_LABELS: Record<NRNodeCategory | 'all', string> = {
   all: 'همه',
   common: 'عمومی',
   function: 'پردازش',
-  network: 'شبکه',
+  network: 'اینترنت اشیا',
   dashboard: 'داشبورد',
 };
 

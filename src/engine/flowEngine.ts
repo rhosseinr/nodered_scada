@@ -163,6 +163,97 @@ export interface ExecutionCallbacks {
 }
 
 const MAX_DEPTH = 24;
+const SKIP_NOISE_KEYS = new Set(['id', 'hour', 'timestamp', 'time', 'port', 'index']);
+
+function sampleGaussian(): number {
+  const u1 = Math.max(1e-10, Math.random());
+  const u2 = Math.random();
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+function sampleNoise(stdDev: number, distribution: 'uniform' | 'gaussian'): number {
+  const delta = distribution === 'gaussian' ? sampleGaussian() * stdDev : (Math.random() * 2 - 1) * stdDev;
+  return delta;
+}
+
+function parseTargetFields(raw?: string): Set<string> {
+  const set = new Set<string>();
+  if (!raw) return set;
+  raw
+    .split(/[,،]/)
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean)
+    .forEach((field) => set.add(field));
+  return set;
+}
+
+function applyNoiseToPayload(
+  payload: unknown,
+  stdDev: number,
+  distribution: 'uniform' | 'gaussian',
+  targetFields: Set<string>
+): { payload: unknown; applied: boolean } {
+  if (typeof payload === 'number' && Number.isFinite(payload)) {
+    const next = Math.round((payload + sampleNoise(stdDev, distribution)) * 100) / 100;
+    return { payload: next, applied: true };
+  }
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const copy: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
+    let applied = false;
+    for (const [key, val] of Object.entries(copy)) {
+      if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+      const lowerKey = key.toLowerCase();
+      if (targetFields.size > 0 ? !targetFields.has(lowerKey) : SKIP_NOISE_KEYS.has(lowerKey)) {
+        continue;
+      }
+      copy[key] = Math.round((val + sampleNoise(stdDev, distribution)) * 100) / 100;
+      applied = true;
+    }
+    return { payload: copy, applied };
+  }
+  return { payload, applied: false };
+}
+
+function applySpikeToPayload(payload: unknown, targetFields: Set<string>): unknown {
+  const spikeVal = (val: number) => {
+    const dir = Math.random() < 0.35 ? -1 : 1;
+    const magnitude = Math.max(12, Math.abs(val) * 0.5 + 8 + Math.random() * 14);
+    return Math.round((val + dir * magnitude) * 100) / 100;
+  };
+  if (typeof payload === 'number' && Number.isFinite(payload)) {
+    return spikeVal(payload);
+  }
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const copy: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
+    for (const [key, val] of Object.entries(copy)) {
+      if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+      const lowerKey = key.toLowerCase();
+      if (targetFields.size > 0 ? !targetFields.has(lowerKey) : SKIP_NOISE_KEYS.has(lowerKey)) {
+        continue;
+      }
+      copy[key] = spikeVal(val);
+    }
+    return copy;
+  }
+  return payload;
+}
+
+function applyNullToPayload(payload: unknown, targetFields: Set<string>): unknown {
+  if (typeof payload === 'number') return null;
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const copy: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
+    for (const [key, val] of Object.entries(copy)) {
+      if (typeof val !== 'number') continue;
+      const lowerKey = key.toLowerCase();
+      if (targetFields.size > 0 ? !targetFields.has(lowerKey) : SKIP_NOISE_KEYS.has(lowerKey)) {
+        continue;
+      }
+      copy[key] = null;
+    }
+    return copy;
+  }
+  return null;
+}
 
 export function triggerNodeMessage(
   flow: NRFlow,
@@ -202,17 +293,138 @@ export function triggerNodeMessage(
     return;
   }
 
+  const topic = sourceNode.topic || sourceNode.mqttTopic || '';
+  const targetFields = parseTargetFields(sourceNode.noiseFields);
+  const errorRatePct = Math.max(0, Math.min(100, Number(sourceNode.errorRatePct ?? 0)));
+  const errorMode = sourceNode.errorMode ?? 'drop';
+  const noiseEnabled = Boolean(sourceNode.noiseEnabled);
+  const noiseStdDev = Math.max(0, Math.min(100, Number(sourceNode.noiseStdDev ?? 0)));
+  const noiseDistribution = sourceNode.noiseDistribution === 'uniform' ? 'uniform' : 'gaussian';
+
+  let simulatedError: string | null = null;
+  let noiseApplied = false;
+
+  if (overridePayload === undefined && errorRatePct > 0 && Math.random() * 100 < errorRatePct) {
+    simulatedError = errorMode;
+    if (errorMode === 'drop') {
+      callbacks.onStatus(sourceNode.id, {
+        text: 'قطع بسته',
+        tone: 'error',
+        updatedAt: Date.now(),
+      });
+      callbacks.onDebug({
+        id: makeMsgId(),
+        timestamp: nowTime(),
+        flowId: flow.id,
+        nodeId: sourceNode.id,
+        nodeName: sourceNode.name || sourceNode.type,
+        nodeType: sourceNode.type,
+        topic,
+        msg: {
+          _msgid: makeMsgId(),
+          topic,
+          payload: null,
+          sensorMeta: { simulated: true, error: 'packet_drop' },
+        },
+        property: 'payload',
+        level: 'warn',
+        errorText: `خطای تصادفی شبیه‌سازی‌شده (${errorRatePct}%): بسته داده حسگر از دست رفت (Packet Drop)`,
+      });
+      return;
+    }
+    if (errorMode === 'null') {
+      payload = applyNullToPayload(payload, targetFields);
+    } else if (errorMode === 'spike') {
+      payload = applySpikeToPayload(payload, targetFields);
+    } else if (errorMode === 'corrupt') {
+      payload = 'ERR_CHECKSUM_FAIL';
+    }
+  } else if (overridePayload === undefined && noiseEnabled && noiseStdDev > 0) {
+    const result = applyNoiseToPayload(payload, noiseStdDev, noiseDistribution, targetFields);
+    payload = result.payload;
+    noiseApplied = result.applied;
+  }
+
   const msg: NRMessage = {
     _msgid: makeMsgId(),
-    topic: sourceNode.topic || sourceNode.mqttTopic || '',
+    topic,
     payload,
   };
 
-  callbacks.onStatus(sourceNode.id, {
-    text: 'ارسال شد',
-    tone: 'ok',
-    updatedAt: Date.now(),
-  });
+  if (simulatedError || noiseApplied) {
+    msg.sensorMeta = {
+      simulated: true,
+      ...(simulatedError ? { error: simulatedError } : {}),
+      ...(noiseApplied
+        ? { noiseApplied: true, distribution: noiseDistribution, stdDev: noiseStdDev }
+        : {}),
+    };
+  }
+
+  if (simulatedError === 'null') {
+    callbacks.onStatus(sourceNode.id, {
+      text: 'خطای null',
+      tone: 'warn',
+      updatedAt: Date.now(),
+    });
+    callbacks.onDebug({
+      id: makeMsgId(),
+      timestamp: nowTime(),
+      flowId: flow.id,
+      nodeId: sourceNode.id,
+      nodeName: sourceNode.name || sourceNode.type,
+      nodeType: sourceNode.type,
+      topic,
+      msg: cloneMessage(msg),
+      property: 'payload',
+      level: 'warn',
+      errorText: `خطای تصادفی شبیه‌سازی‌شده (${errorRatePct}%): مقدار حسگر null ارسال شد`,
+    });
+  } else if (simulatedError === 'spike') {
+    callbacks.onStatus(sourceNode.id, {
+      text: 'جهش ناگهانی',
+      tone: 'warn',
+      updatedAt: Date.now(),
+    });
+    callbacks.onDebug({
+      id: makeMsgId(),
+      timestamp: nowTime(),
+      flowId: flow.id,
+      nodeId: sourceNode.id,
+      nodeName: sourceNode.name || sourceNode.type,
+      nodeType: sourceNode.type,
+      topic,
+      msg: cloneMessage(msg),
+      property: 'payload',
+      level: 'warn',
+      errorText: `خطای تصادفی شبیه‌سازی‌شده (${errorRatePct}%): جهش ناگهانی (Outlier Spike) در داده حسگر`,
+    });
+  } else if (simulatedError === 'corrupt') {
+    callbacks.onStatus(sourceNode.id, {
+      text: 'داده مخدوش',
+      tone: 'error',
+      updatedAt: Date.now(),
+    });
+    callbacks.onDebug({
+      id: makeMsgId(),
+      timestamp: nowTime(),
+      flowId: flow.id,
+      nodeId: sourceNode.id,
+      nodeName: sourceNode.name || sourceNode.type,
+      nodeType: sourceNode.type,
+      topic,
+      msg: cloneMessage(msg),
+      property: 'payload',
+      level: 'error',
+      errorText: `خطای تصادفی شبیه‌سازی‌شده (${errorRatePct}%): بسته مخدوش (ERR_CHECKSUM_FAIL) ارسال شد`,
+    });
+  } else {
+    callbacks.onStatus(sourceNode.id, {
+      text: noiseApplied ? `ارسال (±${noiseStdDev})` : 'ارسال شد',
+      tone: 'ok',
+      updatedAt: Date.now(),
+    });
+  }
 
   sendFromNode(flow, sourceNode, 0, msg, callbacks, 0);
 }
@@ -255,6 +467,64 @@ function sendFromNode(
   });
 }
 
+export interface StreamHelperApi {
+  window: (value: number, size?: number, key?: string) => number[];
+  avg: (values: number[]) => number;
+  min: (values: number[]) => number;
+  max: (values: number[]) => number;
+  clamp: (value: number, min: number, max: number) => number;
+  round: (value: number, digits?: number) => number;
+  rate: (value: number, key?: string) => number;
+  count: (key?: string) => number;
+}
+
+export function createStreamHelpers(
+  getCtx: (k: string) => unknown,
+  setCtx: (k: string, v: unknown) => void
+): StreamHelperApi {
+  return {
+    window: (value: number, size = 5, key = '__win') => {
+      const cap = Math.max(1, Math.min(200, Math.round(size)));
+      const prev = getCtx(key);
+      const list = Array.isArray(prev) ? prev.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)) : [];
+      const next = Number.isFinite(value) ? [...list, value].slice(-cap) : list;
+      setCtx(key, next);
+      return next;
+    },
+    avg: (values: number[]) => {
+      const valid = Array.isArray(values) ? values.filter((n) => typeof n === 'number' && Number.isFinite(n)) : [];
+      if (valid.length === 0) return 0;
+      return valid.reduce((sum, n) => sum + n, 0) / valid.length;
+    },
+    min: (values: number[]) => {
+      const valid = Array.isArray(values) ? values.filter((n) => typeof n === 'number' && Number.isFinite(n)) : [];
+      return valid.length === 0 ? 0 : Math.min(...valid);
+    },
+    max: (values: number[]) => {
+      const valid = Array.isArray(values) ? values.filter((n) => typeof n === 'number' && Number.isFinite(n)) : [];
+      return valid.length === 0 ? 0 : Math.max(...valid);
+    },
+    clamp: (value: number, min: number, max: number) => Math.max(min, Math.min(max, value)),
+    round: (value: number, digits = 2) => {
+      if (!Number.isFinite(value)) return 0;
+      const factor = Math.pow(10, Math.max(0, Math.min(6, Math.round(digits))));
+      return Math.round(value * factor) / factor;
+    },
+    rate: (value: number, key = '__lastVal') => {
+      const prev = getCtx(key);
+      setCtx(key, value);
+      if (typeof prev !== 'number' || !Number.isFinite(prev) || !Number.isFinite(value)) return 0;
+      return value - prev;
+    },
+    count: (key = '__count') => {
+      const prev = Number(getCtx(key) ?? 0);
+      const next = Number.isFinite(prev) ? prev + 1 : 1;
+      setCtx(key, next);
+      return next;
+    },
+  };
+}
+
 function processNode(
   flow: NRFlow,
   node: NRNode,
@@ -284,8 +554,11 @@ function processNode(
       break;
     }
 
-    case 'function': {
+    case 'function':
+    case 'custom_function': {
+      const isCustom = node.type === 'custom_function';
       const code = node.func ?? 'return msg;';
+      const setupCode = (node.setupFunc ?? '').trim();
       const globalMap = GLOBAL_CONTEXT;
       let sentViaApi = false;
 
@@ -330,8 +603,8 @@ function processNode(
             timestamp: nowTime(),
             flowId: flow.id,
             nodeId: node.id,
-            nodeName: node.name || 'function',
-            nodeType: 'function',
+            nodeName: node.name || node.type,
+            nodeType: node.type,
             topic: msg.topic,
             msg,
             property: 'payload',
@@ -345,8 +618,8 @@ function processNode(
             timestamp: nowTime(),
             flowId: flow.id,
             nodeId: node.id,
-            nodeName: node.name || 'function',
-            nodeType: 'function',
+            nodeName: node.name || node.type,
+            nodeType: node.type,
             topic: msg.topic,
             msg,
             property: 'payload',
@@ -360,14 +633,20 @@ function processNode(
             timestamp: nowTime(),
             flowId: flow.id,
             nodeId: node.id,
-            nodeName: node.name || 'function',
-            nodeType: 'function',
+            nodeName: node.name || node.type,
+            nodeType: node.type,
             topic: msg.topic,
             msg: { _msgid: msg._msgid, topic: msg.topic, payload: text },
             property: 'payload',
             level: 'info',
           });
         },
+      };
+
+      const ctxPrefix = `${flow.id}:node:${node.id}:`;
+      const contextApi = {
+        get: (key: string) => callbacks.flowContext.get(`${ctxPrefix}${key}`),
+        set: (key: string, val: unknown) => callbacks.flowContext.set(`${ctxPrefix}${key}`, val),
       };
 
       const flowApi = {
@@ -380,9 +659,25 @@ function processNode(
         set: (key: string, val: unknown) => globalMap.set(key, val),
       };
 
+      const streamApi = createStreamHelpers(contextApi.get, contextApi.set);
+
       try {
-        const fn = new Function('msg', 'node', 'flow', 'global', code);
-        const result = fn(msg, nodeApi, flowApi, globalApi);
+        if (isCustom && setupCode) {
+          const initFlagKey = `${ctxPrefix}__setupSignature`;
+          if (callbacks.flowContext.get(initFlagKey) !== setupCode) {
+            const initFn = new Function('context', 'node', 'flow', 'global', 'stream', setupCode);
+            initFn(contextApi, nodeApi, flowApi, globalApi, streamApi);
+            callbacks.flowContext.set(initFlagKey, setupCode);
+          }
+        }
+
+        const fn = isCustom
+          ? new Function('msg', 'node', 'context', 'flow', 'global', 'stream', code)
+          : new Function('msg', 'node', 'flow', 'global', code);
+        const result = isCustom
+          ? fn(msg, nodeApi, contextApi, flowApi, globalApi, streamApi)
+          : fn(msg, nodeApi, flowApi, globalApi);
+
         if (result !== undefined && result !== null) {
           dispatchOutput(result);
         } else if (!sentViaApi) {
@@ -396,8 +691,8 @@ function processNode(
           timestamp: nowTime(),
           flowId: flow.id,
           nodeId: node.id,
-          nodeName: node.name || 'function',
-          nodeType: 'function',
+          nodeName: node.name || node.type,
+          nodeType: node.type,
           topic: msg.topic,
           msg,
           property: 'payload',

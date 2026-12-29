@@ -11,7 +11,16 @@ import {
   XCircle,
 } from 'lucide-react';
 import { NODE_CATALOG } from '../data/nodeCatalog';
-import type { ChangeRule, DebugEntry, NRNode, PayloadType, SwitchRule } from '../types/nodered';
+import {
+  isSensorSourceNode,
+  type ChangeRule,
+  type DebugEntry,
+  type NoiseDistribution,
+  type NRNode,
+  type PayloadType,
+  type SensorErrorMode,
+  type SwitchRule,
+} from '../types/nodered';
 import { FunctionEditor } from './FunctionEditor';
 
 interface NodeInspectorProps {
@@ -268,7 +277,7 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  {(selectedNode.type === 'inject' || selectedNode.type === 'mqtt_in') && (
+                  {isSensorSourceNode(selectedNode) && (
                     <button
                       type="button"
                       onClick={() => onTriggerNode(selectedNode.id)}
@@ -383,8 +392,8 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                 </>
               )}
 
-              {/* MQTT In */}
-              {selectedNode.type === 'mqtt_in' && (
+              {/* MQTT In & IoT Sensor Simulator */}
+              {(selectedNode.type === 'mqtt_in' || selectedNode.type === 'sensor_sim') && (
                 <>
                   <div>
                     <label className="block text-[11px] font-medium text-[#374151] mb-1">
@@ -412,7 +421,7 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                   </div>
                   <div>
                     <label className="block text-[11px] font-medium text-[#374151] mb-1">
-                      نمونه داده شبیه‌سازی‌شده (JSON)
+                      نمونه داده پایه سنسور (JSON)
                     </label>
                     <textarea
                       dir="ltr"
@@ -422,12 +431,174 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       className="w-full px-2.5 py-2 text-xs font-mono bg-[#F9FAFB] border border-[#D1D5DB] rounded-md focus:outline-none focus:border-[#991B1B]"
                     />
                   </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#374151] mb-1">
+                      ارسال خودکار دوره‌ای (ثانیه — ۰ یعنی دستی)
+                    </label>
+                    <input
+                      dir="ltr"
+                      type="number"
+                      min={0}
+                      max={60}
+                      value={selectedNode.repeatSec ?? 0}
+                      onChange={(e) =>
+                        onUpdateNode(selectedNode.id, {
+                          repeatSec: Math.max(0, Math.min(60, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-[#D1D5DB] rounded-md focus:outline-none focus:border-[#991B1B]"
+                    />
+                  </div>
                 </>
               )}
 
-              {/* Function JS editor */}
-              {selectedNode.type === 'function' && (
+              {/* Sensor Noise & Random Error Simulation Parameters */}
+              {isSensorSourceNode(selectedNode) && (
+                <div className="pt-3.5 border-t border-[#E2E5EB] space-y-3.5">
+                  <div>
+                    <div className="text-xs font-semibold text-[#181B20]">
+                      شبیه‌سازی نویز و خطای تصادفی
+                    </div>
+                    <p className="text-[11px] text-[#6B7280] mt-0.5 leading-relaxed">
+                      برای آزمودن تاب‌آوری جریان، نوسان عددی و خطای تصادفی حسگر را روی هر ارسال اعمال کنید.
+                    </p>
+                  </div>
+
+                  {/* Noise toggle */}
+                  <div className="space-y-2.5 bg-[#FAFAFB] border border-[#E2E5EB] rounded-md p-3">
+                    <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
+                      <span className="text-[11px] font-semibold text-[#374151]">
+                        اعمال نویز روی مقادیر عددی
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selectedNode.noiseEnabled)}
+                        onChange={(e) =>
+                          onUpdateNode(selectedNode.id, {
+                            noiseEnabled: e.target.checked,
+                            noiseStdDev: selectedNode.noiseStdDev ?? 0.8,
+                            noiseDistribution: selectedNode.noiseDistribution ?? 'gaussian',
+                          })
+                        }
+                        className="accent-[#991B1B] w-4 h-4"
+                      />
+                    </label>
+
+                    {selectedNode.noiseEnabled && (
+                      <div className="space-y-2.5 pt-1">
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-[#6B7280] mb-1">
+                              دامنه نویز (±)
+                            </label>
+                            <input
+                              dir="ltr"
+                              type="number"
+                              min={0}
+                              max={100}
+                              step={0.1}
+                              value={selectedNode.noiseStdDev ?? 0.8}
+                              onChange={(e) =>
+                                onUpdateNode(selectedNode.id, {
+                                  noiseStdDev: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                                })
+                              }
+                              className="w-full px-2 py-1.5 text-xs font-mono tabular-nums bg-white border border-[#D1D5DB] rounded-md focus:outline-none focus:border-[#991B1B]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-[#6B7280] mb-1">
+                              توزیع نویز
+                            </label>
+                            <select
+                              value={selectedNode.noiseDistribution ?? 'gaussian'}
+                              onChange={(e) =>
+                                onUpdateNode(selectedNode.id, {
+                                  noiseDistribution: e.target.value as NoiseDistribution,
+                                })
+                              }
+                              className="w-full px-2 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded-md focus:outline-none focus:border-[#991B1B]"
+                            >
+                              <option value="gaussian">گوسی (طبیعی)</option>
+                              <option value="uniform">یکنواخت (Uniform)</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] text-[#6B7280] mb-1">
+                            فیلدهای هدف (با کاما — خالی یعنی همه اعداد)
+                          </label>
+                          <input
+                            dir="ltr"
+                            type="text"
+                            value={selectedNode.noiseFields ?? ''}
+                            onChange={(e) =>
+                              onUpdateNode(selectedNode.id, { noiseFields: e.target.value })
+                            }
+                            placeholder="temp, humidity"
+                            className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-[#D1D5DB] rounded-md focus:outline-none focus:border-[#991B1B]"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Random Error controls */}
+                  <div className="space-y-2.5 bg-[#FAFAFB] border border-[#E2E5EB] rounded-md p-3">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label htmlFor="sensor-error-rate" className="font-semibold text-[#374151]">
+                        احتمال خطای تصادفی
+                      </label>
+                      <span dir="ltr" className="font-mono tabular-nums font-semibold text-[#991B1B]">
+                        {selectedNode.errorRatePct ?? 0}%
+                      </span>
+                    </div>
+
+                    <input
+                      id="sensor-error-rate"
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={selectedNode.errorRatePct ?? 0}
+                      onChange={(e) =>
+                        onUpdateNode(selectedNode.id, {
+                          errorRatePct: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="w-full accent-[#991B1B] cursor-pointer"
+                    />
+
+                    {(selectedNode.errorRatePct ?? 0) > 0 && (
+                      <div>
+                        <label className="block text-[10px] text-[#6B7280] mb-1">
+                          نوع خطای شبیه‌سازی‌شده
+                        </label>
+                        <select
+                          value={selectedNode.errorMode ?? 'drop'}
+                          onChange={(e) =>
+                            onUpdateNode(selectedNode.id, {
+                              errorMode: e.target.value as SensorErrorMode,
+                            })
+                          }
+                          className="w-full px-2 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded-md focus:outline-none focus:border-[#991B1B]"
+                        >
+                          <option value="drop">قطع بسته (Packet Drop — بدون ارسال)</option>
+                          <option value="spike">جهش ناگهانی (Outlier Spike)</option>
+                          <option value="null">خوانش خالی (null)</option>
+                          <option value="corrupt">داده مخدوش (ERR_CHECKSUM_FAIL)</option>
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Function & Custom Function JS editor */}
+              {(selectedNode.type === 'function' || selectedNode.type === 'custom_function') && (
                 <FunctionEditor
+                  key={selectedNode.id}
                   node={selectedNode}
                   readOnly={readOnly}
                   onUpdateNode={onUpdateNode}

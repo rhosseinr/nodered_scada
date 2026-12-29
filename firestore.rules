@@ -98,6 +98,20 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidDashboardDoc(data, dashboardId) {
+      return data.id is string && data.id == dashboardId && isValidId(data.id) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.description is string && data.description.size() <= 500 &&
+        data.category is string && data.category.size() <= 80 &&
+        data.widgetIds is list && data.widgetIds.size() <= 50 &&
+        (data.widgetIds.size() == 0 || (data.widgetIds[0] is string && data.widgetIds[0].size() <= 128)) &&
+        data.isDefault is bool &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.updatedBy is string && isValidId(data.updatedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // Trusted Admin Markers
@@ -188,6 +202,37 @@ service cloud.firestore {
         isEditorOrAdmin();
 
       allow delete: if isVerified() && isValidId(flowId) && (
+        isAdmin() ||
+        (isEditorOrAdmin() && existing().ownerId == request.auth.uid)
+      );
+    }
+
+    // Managed Dashboards
+    match /dashboards/{dashboardId} {
+      allow get: if isVerified() && isValidId(dashboardId) && isMemberOrAdmin();
+      allow list: if isVerified() && isMemberOrAdmin();
+
+      allow create: if isVerified() && isValidId(dashboardId) &&
+        incoming().keys().hasAll(['id', 'title', 'description', 'category', 'widgetIds', 'isDefault', 'ownerId', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'title', 'description', 'category', 'widgetIds', 'isDefault', 'ownerId', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        isValidDashboardDoc(incoming(), dashboardId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isEditorOrAdmin();
+
+      allow update: if isVerified() && isValidId(dashboardId) &&
+        isValidDashboardDoc(incoming(), dashboardId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'category', 'widgetIds', 'isDefault', 'updatedBy', 'updatedAt']) &&
+        isEditorOrAdmin();
+
+      allow delete: if isVerified() && isValidId(dashboardId) && (
         isAdmin() ||
         (isEditorOrAdmin() && existing().ownerId == request.auth.uid)
       );

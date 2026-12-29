@@ -44,6 +44,12 @@ export const SAMPLE_FLOWS: NRFlow[] = [
         mqttTopic: 'sensors/+/temp',
         payload: JSON.stringify({ room: 'انبار B', temp: 31.2, humidity: 58 }, null, 2),
         payloadType: 'json',
+        noiseEnabled: true,
+        noiseStdDev: 1.5,
+        noiseDistribution: 'gaussian',
+        noiseFields: 'temp, humidity',
+        errorRatePct: 10,
+        errorMode: 'spike',
       },
       {
         id: 'n-fn-convert',

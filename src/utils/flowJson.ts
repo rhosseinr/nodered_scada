@@ -5,12 +5,16 @@ const TYPE_MAP_FROM_REAL: Record<string, NRNodeType> = {
   inject: 'inject',
   debug: 'debug',
   function: 'function',
+  'custom fn': 'custom_function',
+  custom_function: 'custom_function',
   switch: 'switch',
   change: 'change',
   template: 'template',
   delay: 'delay',
   'mqtt in': 'mqtt_in',
   mqtt_in: 'mqtt_in',
+  'sensor sim': 'sensor_sim',
+  sensor_sim: 'sensor_sim',
   ui_gauge: 'ui_gauge',
   ui_text: 'ui_text',
   ui_switch: 'ui_switch',
@@ -23,11 +27,13 @@ const TYPE_MAP_TO_REAL: Record<NRNodeType, string> = {
   inject: 'inject',
   debug: 'debug',
   function: 'function',
+  custom_function: 'custom fn',
   switch: 'switch',
   change: 'change',
   template: 'template',
   delay: 'delay',
   mqtt_in: 'mqtt in',
+  sensor_sim: 'sensor sim',
   ui_gauge: 'ui_gauge',
   ui_text: 'ui_text',
   ui_switch: 'ui_switch',
@@ -61,13 +67,29 @@ export function exportFlowToNodeRedJson(flow: NRFlow): string {
       base.payloadType = n.payloadType ?? 'json';
       base.topic = n.topic ?? '';
       base.repeat = n.repeatSec ? String(n.repeatSec) : '';
-    } else if (n.type === 'mqtt_in') {
+      if (n.noiseEnabled !== undefined) base.noiseEnabled = n.noiseEnabled;
+      if (n.noiseStdDev !== undefined) base.noiseStdDev = n.noiseStdDev;
+      if (n.noiseDistribution) base.noiseDistribution = n.noiseDistribution;
+      if (n.noiseFields !== undefined) base.noiseFields = n.noiseFields;
+      if (n.errorRatePct !== undefined) base.errorRatePct = n.errorRatePct;
+      if (n.errorMode) base.errorMode = n.errorMode;
+    } else if (n.type === 'mqtt_in' || n.type === 'sensor_sim') {
       base.topic = n.mqttTopic ?? '';
       base.broker = n.broker ?? '';
       base.payload = n.payload ?? '';
-    } else if (n.type === 'function') {
+      if (n.repeatSec) base.repeat = String(n.repeatSec);
+      if (n.noiseEnabled !== undefined) base.noiseEnabled = n.noiseEnabled;
+      if (n.noiseStdDev !== undefined) base.noiseStdDev = n.noiseStdDev;
+      if (n.noiseDistribution) base.noiseDistribution = n.noiseDistribution;
+      if (n.noiseFields !== undefined) base.noiseFields = n.noiseFields;
+      if (n.errorRatePct !== undefined) base.errorRatePct = n.errorRatePct;
+      if (n.errorMode) base.errorMode = n.errorMode;
+    } else if (n.type === 'function' || n.type === 'custom_function') {
       base.func = n.func ?? '';
       base.outputs = n.outputs ?? 1;
+      if (n.type === 'custom_function' && n.setupFunc !== undefined) {
+        base.setupFunc = n.setupFunc;
+      }
     } else if (n.type === 'switch') {
       base.property = n.property ?? 'payload';
       base.propertyType = 'msg';
@@ -166,12 +188,41 @@ export function importNodeRedJson(jsonText: string): { flow?: NRFlow; error?: st
         node.payloadType = raw.payloadType;
       }
       if (typeof raw.topic === 'string') node.topic = raw.topic;
-    } else if (mappedType === 'mqtt_in') {
+      if (typeof raw.noiseEnabled === 'boolean') node.noiseEnabled = raw.noiseEnabled;
+      if (typeof raw.noiseStdDev === 'number') node.noiseStdDev = Math.max(0, Math.min(100, raw.noiseStdDev));
+      if (raw.noiseDistribution === 'uniform' || raw.noiseDistribution === 'gaussian') {
+        node.noiseDistribution = raw.noiseDistribution;
+      }
+      if (typeof raw.noiseFields === 'string') node.noiseFields = raw.noiseFields;
+      if (typeof raw.errorRatePct === 'number') node.errorRatePct = Math.max(0, Math.min(100, raw.errorRatePct));
+      if (raw.errorMode === 'drop' || raw.errorMode === 'null' || raw.errorMode === 'spike' || raw.errorMode === 'corrupt') {
+        node.errorMode = raw.errorMode;
+      }
+    } else if (mappedType === 'mqtt_in' || mappedType === 'sensor_sim') {
       if (typeof raw.topic === 'string') node.mqttTopic = raw.topic;
       if (typeof raw.broker === 'string') node.broker = raw.broker;
       if (raw.payload !== undefined) node.payload = String(raw.payload);
-    } else if (mappedType === 'function') {
+      if (raw.repeat !== undefined && !Number.isNaN(Number(raw.repeat))) {
+        node.repeatSec = Math.max(0, Math.min(60, Number(raw.repeat)));
+      }
+      if (typeof raw.noiseEnabled === 'boolean') node.noiseEnabled = raw.noiseEnabled;
+      if (typeof raw.noiseStdDev === 'number') node.noiseStdDev = Math.max(0, Math.min(100, raw.noiseStdDev));
+      if (raw.noiseDistribution === 'uniform' || raw.noiseDistribution === 'gaussian') {
+        node.noiseDistribution = raw.noiseDistribution;
+      }
+      if (typeof raw.noiseFields === 'string') node.noiseFields = raw.noiseFields;
+      if (typeof raw.errorRatePct === 'number') node.errorRatePct = Math.max(0, Math.min(100, raw.errorRatePct));
+      if (raw.errorMode === 'drop' || raw.errorMode === 'null' || raw.errorMode === 'spike' || raw.errorMode === 'corrupt') {
+        node.errorMode = raw.errorMode;
+      }
+    } else if (mappedType === 'function' || mappedType === 'custom_function') {
       if (typeof raw.func === 'string') node.func = raw.func;
+      if (typeof raw.outputs === 'number' && !Number.isNaN(raw.outputs)) {
+        node.outputs = Math.max(1, Math.min(4, Math.round(raw.outputs)));
+      }
+      if (mappedType === 'custom_function' && typeof raw.setupFunc === 'string') {
+        node.setupFunc = raw.setupFunc;
+      }
     } else if (mappedType === 'switch') {
       if (typeof raw.property === 'string') node.property = raw.property;
       if (Array.isArray(raw.rules)) {

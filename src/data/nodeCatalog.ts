@@ -3,7 +3,7 @@ import type { NRNode, NRNodeCategory, NRNodeType, PaletteNodeDef } from '../type
 export const CATEGORY_LABELS: Record<NRNodeCategory, string> = {
   common: 'عمومی',
   function: 'پردازش و منطق',
-  network: 'شبکه و سنسور',
+  network: 'اینترنت اشیا و سنسور',
   dashboard: 'نمایشگر داشبورد',
 };
 
@@ -73,6 +73,29 @@ export const NODE_CATALOG: Record<NRNodeType, PaletteNodeDef> = {
       wires: [[]],
       outputs: 1,
       func: `// تغییر یا افزودن فیلد به پیام\nmsg.payload = {\n  ...msg.payload,\n  processedAt: new Date().toLocaleTimeString('fa-IR')\n};\nreturn msg;`,
+    }),
+  },
+  custom_function: {
+    type: 'custom_function',
+    label: 'custom fn',
+    labelFa: 'Function سفارشی',
+    descriptionFa: 'نوشتن جاوااسکریپت سفارشی با حافظه جریان، On Start و ابزارهای استریم',
+    category: 'function',
+    color: '#FDBA74',
+    borderColor: '#C2410C',
+    inputs: 1,
+    outputs: 1,
+    createDefault: (flowId, x, y, id): NRNode => ({
+      id,
+      type: 'custom_function',
+      z: flowId,
+      name: 'Function سفارشی',
+      x,
+      y,
+      wires: [[]],
+      outputs: 1,
+      setupFunc: `// این کد فقط یک‌بار هنگام شروع جریان اجرا می‌شود\ncontext.set('threshold', 32);\ncontext.set('count', 0);`,
+      func: `// دستکاری پیام‌های جریانی با ابزارهای context و stream\nconst raw = Number(msg.payload?.temp ?? msg.payload);\nif (!Number.isFinite(raw)) {\n  node.warn('مقدار عددی نیست — رد شد');\n  node.status({ text: 'داده نامعتبر', fill: 'yellow' });\n  return null;\n}\n\nconst win = stream.window(raw, 5);\nconst avg = stream.round(stream.avg(win), 2);\nconst delta = stream.round(stream.rate(raw), 2);\nconst count = stream.count();\nconst limit = context.get('threshold') ?? 32;\n\nmsg.payload = {\n  ...(typeof msg.payload === 'object' && msg.payload ? msg.payload : { value: raw }),\n  smoothedTemp: avg,\n  delta,\n  sampleCount: count,\n  overThreshold: raw > limit\n};\n\nnode.status({\n  text: '#' + count + ' | avg ' + avg,\n  fill: raw > limit ? 'red' : 'green'\n});\nreturn msg;`,
     }),
   },
   switch: {
@@ -187,6 +210,43 @@ export const NODE_CATALOG: Record<NRNodeType, PaletteNodeDef> = {
       mqttTopic: 'factory/line1/temp',
       payload: JSON.stringify({ temp: 24.5, unit: 'C' }, null, 2),
       payloadType: 'json',
+      noiseEnabled: false,
+      noiseStdDev: 0.8,
+      noiseDistribution: 'gaussian',
+      noiseFields: 'temp',
+      errorRatePct: 0,
+      errorMode: 'drop',
+    }),
+  },
+  sensor_sim: {
+    type: 'sensor_sim',
+    label: 'sensor sim',
+    labelFa: 'شبیه‌ساز حسگر IoT',
+    descriptionFa: 'تزریق داده حسگر همراه با نویز گوسی/یکنواخت و خطای تصادفی',
+    category: 'network',
+    color: '#C7D2FE',
+    borderColor: '#6366F1',
+    inputs: 0,
+    outputs: 1,
+    createDefault: (flowId, x, y, id): NRNode => ({
+      id,
+      type: 'sensor_sim',
+      z: flowId,
+      name: 'حسگر شبیه‌سازی‌شده',
+      x,
+      y,
+      wires: [[]],
+      broker: 'broker.emqx.io:1883',
+      mqttTopic: 'iot/lab/env-01',
+      payload: JSON.stringify({ room: 'آزمایشگاه', temp: 26.2, humidity: 48 }, null, 2),
+      payloadType: 'json',
+      repeatSec: 0,
+      noiseEnabled: true,
+      noiseStdDev: 1.2,
+      noiseDistribution: 'gaussian',
+      noiseFields: 'temp, humidity',
+      errorRatePct: 10,
+      errorMode: 'spike',
     }),
   },
   ui_gauge: {
@@ -337,11 +397,13 @@ export const PALETTE_ORDER: NRNodeType[] = [
   'inject',
   'debug',
   'function',
+  'custom_function',
   'switch',
   'change',
   'template',
   'delay',
   'mqtt_in',
+  'sensor_sim',
   'ui_gauge',
   'ui_chart',
   'ui_env_chart',
@@ -354,7 +416,7 @@ export function getNodeOutputCount(node: NRNode): number {
   if (node.type === 'switch') {
     return Math.max(1, node.rules?.length ?? 1);
   }
-  if (node.type === 'function') {
+  if (node.type === 'function' || node.type === 'custom_function') {
     return Math.max(1, Math.min(4, node.outputs ?? 1));
   }
   return NODE_CATALOG[node.type]?.outputs ?? 0;
