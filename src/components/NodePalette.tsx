@@ -77,6 +77,35 @@ const CATEGORY_SHORT_LABELS: Record<NRNodeCategory | 'all', string> = {
   dashboard: 'داشبورد',
 };
 
+const NODE_SEARCH_KEYWORDS: Partial<Record<NRNodeType, string[]>> = {
+  inject: ['ورودی', 'تست', 'شروع', 'تایمر', 'دوره ای', 'trigger', 'input', 'json', 'payload'],
+  debug: ['خروجی', 'لاگ', 'گزارش', 'خطا', 'مصرف', 'log', 'console', 'output', 'msg'],
+  function: ['پردازش', 'داده', 'کد', 'اسکریپت', 'جاوااسکریپت', 'js', 'javascript', 'transform', 'filter', 'map'],
+  custom_function: ['پردازش', 'داده', 'استریم', 'فیلتر', 'میانگین', 'جاوااسکریپت', 'js', 'stream', 'window', 'context', 'on start', 'state'],
+  switch: ['شرط', 'مسیریابی', 'فیلتر', 'مقایسه', 'پردازش', 'داده', 'if', 'route', 'filter', 'branch'],
+  change: ['تغییر', 'ویرایش', 'پردازش', 'داده', 'فیلد', 'حذف', 'ست', 'set', 'delete', 'transform', 'msg'],
+  template: ['قالب', 'متن', 'فرمت', 'داده', 'mustache', 'string', 'format'],
+  delay: ['تاخیر', 'تأخیر', 'مکث', 'صبر', 'تایمر', 'زمان', 'wait', 'throttle', 'timer', 'ms'],
+  mqtt_in: ['اینترنت اشیا', 'سنسور', 'حسگر', 'شبکه', 'بروکر', 'تاپیک', 'iot', 'mqtt', 'broker', 'topic', 'telemetry', 'sensor'],
+  sensor_sim: ['اینترنت اشیا', 'سنسور', 'حسگر', 'شبیه ساز', 'نویز', 'خطا', 'دما', 'رطوبت', 'iot', 'sensor', 'noise', 'gaussian', 'uniform', 'spike', 'error'],
+  ui_gauge: ['اینترنت اشیا', 'سنسور', 'حسگر', 'دما', 'عقربه', 'گیج', 'داشبورد', 'gauge', 'meter', 'number'],
+  ui_text: ['متن', 'وضعیت', 'هشدار', 'اعلان', 'داشبورد', 'text', 'alert', 'status'],
+  ui_switch: ['کلید', 'کنترل', 'روشن', 'خاموش', 'وضعیت', 'اینترنت اشیا', 'indicator', 'toggle', 'on', 'off'],
+  ui_chart: ['نمودار', 'چارت', 'روند', 'سنسور', 'حسگر', 'داده', 'chart', 'line', 'graph', 'timeseries'],
+  ui_table: ['جدول', 'داده', 'گزارش', 'رکورد', 'فیلتر', 'سنسور', 'حسگر', 'table', 'grid', 'rows'],
+  ui_env_chart: ['دما', 'رطوبت', 'محیط', 'سنسور', 'حسگر', 'نمودار', 'اینترنت اشیا', 'iot', 'temp', 'humidity', 'env'],
+};
+
+function normalizeSearchText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/[\u200c\u200f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export const NodePalette: React.FC<NodePaletteProps> = ({ onAddNode, readOnly = false }) => {
   const [query, setQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<NRNodeCategory | 'all'>('all');
@@ -102,7 +131,8 @@ export const NodePalette: React.FC<NodePaletteProps> = ({ onAddNode, readOnly = 
   }, []);
 
   const { grouped, flatMatches } = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = normalizeSearchText(query);
+    const terms = q ? q.split(' ').filter(Boolean) : [];
     const map = new Map<NRNodeCategory, NRNodeType[]>();
     const flat: NRNodeType[] = [];
     CATEGORY_ORDER.forEach((cat) => map.set(cat, []));
@@ -111,14 +141,17 @@ export const NodePalette: React.FC<NodePaletteProps> = ({ onAddNode, readOnly = 
       const def = NODE_CATALOG[type];
       if (activeCategory !== 'all' && def.category !== activeCategory) continue;
 
-      const catLabel = CATEGORY_LABELS[def.category].toLowerCase();
-      const matches =
-        !q ||
-        type.toLowerCase().includes(q) ||
-        def.label.toLowerCase().includes(q) ||
-        def.labelFa.toLowerCase().includes(q) ||
-        def.descriptionFa.toLowerCase().includes(q) ||
-        catLabel.includes(q);
+      const haystack = normalizeSearchText(
+        [
+          type,
+          def.label,
+          def.labelFa,
+          def.descriptionFa,
+          CATEGORY_LABELS[def.category],
+          ...(NODE_SEARCH_KEYWORDS[type] ?? []),
+        ].join(' ')
+      );
+      const matches = terms.length === 0 || terms.every((term) => haystack.includes(term));
       if (matches) {
         map.get(def.category)?.push(type);
         flat.push(type);

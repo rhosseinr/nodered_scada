@@ -29,14 +29,15 @@ const PERMISSION_MATRIX: Array<{
 ];
 
 export const AccessControlView: React.FC<{ onNotify: (msg: string) => void }> = ({ onNotify }) => {
-  const { profile, isAdmin, refreshProfile } = useAuth();
+  const { profile, authMode, firestoreOffline, isAdmin, refreshProfile } = useAuth();
+  const isFirebaseAdmin = isAdmin && authMode === 'firebase' && !firestoreOffline;
   const [users, setUsers] = useState<WorkspaceUser[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savingUid, setSavingUid] = useState<string | null>(null);
 
   const fetchUsers = useCallback(async () => {
-    if (!isAdmin) return;
+    if (!isFirebaseAdmin) return;
     setLoading(true);
     setError(null);
     try {
@@ -47,7 +48,7 @@ export const AccessControlView: React.FC<{ onNotify: (msg: string) => void }> = 
     } finally {
       setLoading(false);
     }
-  }, [isAdmin]);
+  }, [isFirebaseAdmin]);
 
   useEffect(() => {
     void fetchUsers();
@@ -91,7 +92,7 @@ export const AccessControlView: React.FC<{ onNotify: (msg: string) => void }> = 
               <span>{ROLE_DESCRIPTIONS[profile?.role ?? 'viewer']}</span>
             </p>
           </div>
-          {isAdmin && (
+          {isFirebaseAdmin && (
             <button
               type="button"
               onClick={() => void fetchUsers()}
@@ -105,7 +106,7 @@ export const AccessControlView: React.FC<{ onNotify: (msg: string) => void }> = 
         </div>
 
         {/* Admin user directory */}
-        {isAdmin ? (
+        {isFirebaseAdmin ? (
           <section className="space-y-3">
             <h2 className="text-sm font-semibold text-[#181B20] flex items-center gap-2">
               <Shield className="w-4 h-4 text-[#991B1B]" />
@@ -204,6 +205,33 @@ export const AccessControlView: React.FC<{ onNotify: (msg: string) => void }> = 
                 </tbody>
               </table>
             </div>
+          </section>
+        ) : authMode === 'firebase' && firestoreOffline ? (
+          <section className="bg-white border border-[#E2E5EB] rounded-lg p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <div className="text-sm font-semibold text-[#181B20] mb-1">
+                دیتابیس ابری در حال حاضر در دسترس نیست
+              </div>
+              <p className="text-xs text-[#6B7280] leading-relaxed">
+                مدیریت لیست کاربران نیازمند اتصال به Firestore است. محیط کاری در حالت آفلاین فعال است و می‌توانید پس از بررسی اتصال دوباره تلاش کنید.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshProfile()}
+              className="px-3.5 py-2 text-xs font-medium bg-[#181B20] hover:bg-[#272B33] text-white rounded-md cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-center"
+            >
+              تلاش مجدد برای اتصال
+            </button>
+          </section>
+        ) : authMode === 'local' ? (
+          <section className="bg-white border border-[#E2E5EB] rounded-lg p-6">
+            <div className="text-sm font-semibold text-[#181B20] mb-1">
+              ورود با حساب مدیر محلی ({profile?.displayName || 'admin'})
+            </div>
+            <p className="text-xs text-[#6B7280] leading-relaxed">
+              شما با دسترسی کامل مدیر در نشست فعلی وارد شده‌اید. برای مشاهده و تغییر نقش کاربران ثبت‌شده در دیتابیس ابری، از طریق حساب گوگل وارد شوید.
+            </p>
           </section>
         ) : (
           <section className="bg-white border border-[#E2E5EB] rounded-lg p-6">

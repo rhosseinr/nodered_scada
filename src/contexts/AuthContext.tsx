@@ -5,22 +5,40 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { auth, googleProvider } from '../firebase';
+import { auth, googleProvider, isFirestoreOfflineError } from '../firebase';
 import {
+  BOOTSTRAPPED_ADMIN_EMAIL,
   ensureUserProfile,
   type UserRole,
   type WorkspaceUser,
 } from '../services/firestoreService';
 
+export type AuthMode = 'firebase' | 'local' | null;
+
+export interface LocalAuthStatus {
+  loaded: boolean;
+  configured: boolean;
+  needsSetup: boolean;
+  source: 'env' | 'claimed' | 'none' | 'error';
+}
+
 interface AuthContextValue {
   firebaseUser: User | null;
   profile: WorkspaceUser | null;
+  authMode: AuthMode;
+  isAuthenticated: boolean;
   authReady: boolean;
   authError: string | null;
+  firestoreOffline: boolean;
+  localAuthStatus: LocalAuthStatus;
+  localAuthError: string | null;
   role: UserRole;
   canEdit: boolean;
   isAdmin: boolean;
   signInWithGoogle: () => Promise<void>;
+  signInWithPassword: (username: string, password: string) => Promise<boolean>;
+  setupLocalAdmin: (username: string, password: string) => Promise<boolean>;
+  refreshLocalAuthStatus: () => Promise<void>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
 }
@@ -61,16 +79,63 @@ function formatAuthError(err: unknown): string {
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [localToken, setLocalToken] = useState<string | null>(null);
+  const [localProfile, setLocalProfile] = useState<WorkspaceUser | null>(null);
   const [profile, setProfile] = useState<WorkspaceUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [firestoreOffline, setFirestoreOffline] = useState(false);
+  const [localAuthError, setLocalAuthError] = useState<string | null>(null);
+  const [localAuthStatus, setLocalAuthStatus] = useState<LocalAuthStatus>({
+    loaded: false,
+    configured: false,
+    needsSetup: false,
+    source: 'none',
+  });
+
   const inFlightProfileRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
+  const localTokenRef = useRef<string | null>(null);
+  localTokenRef.current = localToken;
+
+  const refreshLocalAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status', {
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) {
+        throw new Error('status_failed');
+      }
+      const data = (await res.json()) as {
+        configured?: boolean;
+        needsSetup?: boolean;
+        source?: 'env' | 'claimed' | 'none';
+      };
+      setLocalAuthStatus({
+        loaded: true,
+        configured: Boolean(data.configured),
+        needsSetup: Boolean(data.needsSetup),
+        source: data.source ?? 'none',
+      });
+    } catch {
+      setLocalAuthStatus({
+        loaded: true,
+        configured: false,
+        needsSetup: false,
+        source: 'error',
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLocalAuthStatus();
+  }, [refreshLocalAuthStatus]);
 
   const loadProfileForUser = useCallback(async (user: User | null) => {
     if (!user) {
       inFlightProfileRef.current = null;
       setProfile(null);
       setAuthError(null);
+      setFirestoreOffline(false);
       return;
     }
 
@@ -82,6 +147,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         role: 'viewer',
         email: user.email || undefined,
       });
+      setFirestoreOffline(false);
       setAuthError('ایمیل این حساب تأیید نشده است (email_verified=false)؛ دسترسی نوشتن محدود است.');
       return;
     }
@@ -93,12 +159,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const promise = (async () => {
       try {
-        const wsUser = await ensureUserProfile(user);
+        let wsUser: WorkspaceUser;
+        try {
+          wsUser = await ensureUserProfile(user);
+        } catch (firstErr) {
+          if (!isFirestoreOfflineError(firstErr)) {
+            throw firstErr;
+          }
+          // Brief retry for transient proxy/network drops
+          await new Promise((resolve) => window.setTimeout(resolve, 900));
+          wsUser = await ensureUserProfile(user);
+        }
         setProfile(wsUser);
+        setFirestoreOffline(false);
         setAuthError(null);
       } catch (err) {
-        console.error('Failed to initialize workspace profile:', err);
-        setAuthError('ورود انجام شد، اما دریافت اطلاعات سطح دسترسی از دیتابیس با خطا مواجه شد.');
+        if (isFirestoreOfflineError(err)) {
+          const isBootstrap =
+            user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+          setProfile({
+            uid: user.uid,
+            displayName: user.displayName || user.email?.split('@')[0] || 'کاربر',
+            photoURL: user.photoURL || undefined,
+            role: isBootstrap ? 'admin' : 'viewer',
+            email: user.email || undefined,
+          });
+          setFirestoreOffline(true);
+          setAuthError(null);
+        } else {
+          console.error('Failed to initialize workspace profile:', err);
+          setAuthError('ورود انجام شد، اما دریافت اطلاعات سطح دسترسی از دیتابیس با خطا مواجه شد.');
+        }
       } finally {
         if (inFlightProfileRef.current?.uid === user.uid) {
           inFlightProfileRef.current = null;
@@ -121,12 +212,112 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return unsubscribe;
   }, [loadProfileForUser]);
 
+  const applyLocalSession = useCallback(
+    (
+      token: string,
+      user: { uid: string; username: string; displayName: string; role: UserRole }
+    ) => {
+      setLocalToken(token);
+      setLocalProfile({
+        uid: user.uid,
+        displayName: user.displayName || user.username,
+        role: user.role,
+      });
+      setLocalAuthError(null);
+      setAuthError(null);
+    },
+    []
+  );
+
+  const signInWithPassword = useCallback(
+    async (username: string, password: string): Promise<boolean> => {
+      setLocalAuthError(null);
+      setAuthError(null);
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          token?: string;
+          user?: { uid: string; username: string; displayName: string; role: UserRole };
+          error?: string;
+          needsSetup?: boolean;
+        };
+
+        if (!res.ok || !data.token || !data.user) {
+          if (data.needsSetup) {
+            await refreshLocalAuthStatus();
+          }
+          setLocalAuthError(data.error || 'نام کاربری یا رمز عبور نادرست است.');
+          return false;
+        }
+
+        applyLocalSession(data.token, data.user);
+        return true;
+      } catch {
+        setLocalAuthError('ارتباط با سرور احراز هویت برقرار نشد.');
+        return false;
+      }
+    },
+    [applyLocalSession, refreshLocalAuthStatus]
+  );
+
+  const setupLocalAdmin = useCallback(
+    async (username: string, password: string): Promise<boolean> => {
+      setLocalAuthError(null);
+      setAuthError(null);
+      try {
+        const res = await fetch('/api/auth/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          token?: string;
+          user?: { uid: string; username: string; displayName: string; role: UserRole };
+          error?: string;
+        };
+
+        if (!res.ok || !data.token || !data.user) {
+          await refreshLocalAuthStatus();
+          setLocalAuthError(data.error || 'تنظیم اولیه حساب مدیر انجام نشد.');
+          return false;
+        }
+
+        setLocalAuthStatus({
+          loaded: true,
+          configured: true,
+          needsSetup: false,
+          source: 'claimed',
+        });
+        applyLocalSession(data.token, data.user);
+        return true;
+      } catch {
+        setLocalAuthError('ارتباط با سرور احراز هویت برقرار نشد.');
+        return false;
+      }
+    },
+    [applyLocalSession, refreshLocalAuthStatus]
+  );
+
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
+    setLocalAuthError(null);
     try {
       // Call signInWithPopup synchronously inside the user click gesture so browsers allow popup handoff
       const result = await signInWithPopup(auth, googleProvider);
       if (result.user) {
+        // Clear any prior in-memory local session when switching to Google
+        if (localTokenRef.current) {
+          void fetch('/api/auth/logout', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${localTokenRef.current}` },
+          }).catch(() => undefined);
+          setLocalToken(null);
+          setLocalProfile(null);
+        }
         setFirebaseUser(result.user);
         await loadProfileForUser(result.user);
         setAuthReady(true);
@@ -150,12 +341,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [loadProfileForUser]);
 
   const logout = useCallback(async () => {
-    await signOut(auth);
+    const token = localTokenRef.current;
+    if (token) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch {
+        // Best-effort server token revocation
+      }
+    }
+    setLocalToken(null);
+    setLocalProfile(null);
+    setLocalAuthError(null);
+
+    if (auth.currentUser) {
+      await signOut(auth);
+    }
     inFlightProfileRef.current = null;
     setFirebaseUser(null);
     setProfile(null);
+    setFirestoreOffline(false);
     setAuthError(null);
-  }, []);
+    await refreshLocalAuthStatus();
+  }, [refreshLocalAuthStatus]);
 
   const refreshProfile = useCallback(async () => {
     if (firebaseUser) {
@@ -163,7 +373,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [firebaseUser, loadProfileForUser]);
 
-  const role: UserRole = profile?.role ?? 'viewer';
+  const authMode: AuthMode = firebaseUser ? 'firebase' : localToken && localProfile ? 'local' : null;
+  const isAuthenticated = authMode !== null;
+  const activeProfile = authMode === 'firebase' ? profile : authMode === 'local' ? localProfile : null;
+
+  const role: UserRole = activeProfile?.role ?? 'viewer';
   const isAdmin = role === 'admin';
   const canEdit = role === 'admin' || role === 'editor';
 
@@ -171,13 +385,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     <AuthContext.Provider
       value={{
         firebaseUser,
-        profile,
+        profile: activeProfile,
+        authMode,
+        isAuthenticated,
         authReady,
         authError,
+        firestoreOffline,
+        localAuthStatus,
+        localAuthError,
         role,
         canEdit,
         isAdmin,
         signInWithGoogle,
+        signInWithPassword,
+        setupLocalAdmin,
+        refreshLocalAuthStatus,
         logout,
         refreshProfile,
       }}

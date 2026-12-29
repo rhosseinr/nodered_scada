@@ -1,10 +1,14 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Check,
+  Clock,
   Copy,
+  Download,
   Play,
   Plus,
+  RotateCcw,
   Sliders,
   Terminal,
   Trash2,
@@ -17,6 +21,7 @@ import {
   type DebugEntry,
   type NoiseDistribution,
   type NRNode,
+  type NodeRuntimeStats,
   type PayloadType,
   type SensorErrorMode,
   type SwitchRule,
@@ -25,6 +30,7 @@ import { FunctionEditor } from './FunctionEditor';
 
 interface NodeInspectorProps {
   selectedNode: NRNode | null;
+  nodeStats?: NodeRuntimeStats | null;
   activeTab: 'debug' | 'props';
   debugEntries: DebugEntry[];
   readOnly?: boolean;
@@ -33,6 +39,7 @@ interface NodeInspectorProps {
   onDeleteNode: (nodeId: string) => void;
   onTriggerNode: (nodeId: string) => void;
   onClearDebug: () => void;
+  onResetNodeStats?: (nodeId: string) => void;
 }
 
 const SWITCH_OPS: Array<{ value: SwitchRule['t']; label: string }> = [
@@ -48,6 +55,7 @@ const SWITCH_OPS: Array<{ value: SwitchRule['t']; label: string }> = [
 
 export const NodeInspector: React.FC<NodeInspectorProps> = ({
   selectedNode,
+  nodeStats = null,
   activeTab,
   debugEntries,
   readOnly = false,
@@ -56,8 +64,10 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
   onDeleteNode,
   onTriggerNode,
   onClearDebug,
+  onResetNodeStats,
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [downloaded, setDownloaded] = useState(false);
   const [filterNodeOnly, setFilterNodeOnly] = useState(false);
 
   const visibleEntries =
@@ -65,11 +75,79 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
       ? debugEntries.filter((e) => e.nodeId === selectedNode.id)
       : debugEntries;
 
+  function safeFormatValue(data: unknown): string {
+    if (typeof data === 'string') return data;
+    try {
+      return JSON.stringify(data, null, 2);
+    } catch {
+      return String(data);
+    }
+  }
+
   function copyJson(id: string, data: unknown) {
-    const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+    const text = safeFormatValue(data);
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedId(id);
     window.setTimeout(() => setCopiedId(null), 1200);
+  }
+
+  function downloadDebugLog() {
+    if (visibleEntries.length === 0) return;
+
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(
+      now.getHours()
+    )}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+
+    const isFiltered = Boolean(filterNodeOnly && selectedNode);
+    const headerLines = [
+      'Node-RED Studio - گزارش پیام‌های دیباگ',
+      `زمان خروجی: ${now.toLocaleString('fa-IR')}`,
+      `تعداد پیام‌ها: ${visibleEntries.length}`,
+      isFiltered && selectedNode
+        ? `فیلتر نود: ${selectedNode.name || NODE_CATALOG[selectedNode.type].labelFa} (${selectedNode.id})`
+        : 'فیلتر نود: همه نودها',
+      '='.repeat(60),
+      '',
+    ];
+
+    const bodyLines = visibleEntries.map((entry) => {
+      const levelLabel = entry.level.toUpperCase();
+      const displayData = entry.property === 'full' ? entry.msg : entry.msg.payload;
+      const lines = [
+        `[${entry.timestamp}] [${levelLabel}] ${entry.nodeName} (${entry.nodeType} | id: ${entry.nodeId})`,
+      ];
+      if (entry.topic) {
+        lines.push(`topic: ${entry.topic}`);
+      }
+      if (entry.errorText) {
+        lines.push(`error: ${entry.errorText}`);
+      } else {
+        lines.push(safeFormatValue(displayData));
+      }
+      lines.push('-'.repeat(60));
+      return lines.join('\n');
+    });
+
+    const content = `\uFEFF${headerLines.join('\n')}${bodyLines.join('\n')}\n`;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+
+    const safeNodeSuffix =
+      isFiltered && selectedNode
+        ? `-${selectedNode.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32)}`
+        : '';
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `nodered-debug${safeNodeSuffix}-${stamp}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    setDownloaded(true);
+    window.setTimeout(() => setDownloaded(false), 1400);
   }
 
   function addSwitchRule(node: NRNode) {
@@ -162,15 +240,32 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
               />
               <span>فقط نود انتخاب‌شده</span>
             </label>
-            <button
-              type="button"
-              onClick={onClearDebug}
-              disabled={debugEntries.length === 0}
-              className="text-xs text-[#6B7280] hover:text-[#991B1B] disabled:opacity-40 flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>پاک کردن</span>
-            </button>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={downloadDebugLog}
+                disabled={visibleEntries.length === 0}
+                title="دانلود پیام‌های دیباگ به‌صورت فایل متنی (.txt)"
+                className="text-xs text-[#6B7280] hover:text-[#181B20] disabled:opacity-40 flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+              >
+                {downloaded ? (
+                  <Check className="w-3.5 h-3.5 text-[#15803D]" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                <span>{downloaded ? 'ذخیره شد' : 'دانلود'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onClearDebug}
+                disabled={debugEntries.length === 0}
+                className="text-xs text-[#6B7280] hover:text-[#991B1B] disabled:opacity-40 flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>پاک کردن</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex-1 overflow-y-auto divide-y divide-[#EEF0F3]">
@@ -297,6 +392,63 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   )}
+                </div>
+              </div>
+
+              {/* Runtime stats */}
+              <div className="bg-[#FAFAFB] border border-[#E2E5EB] rounded-md p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[#374151]">
+                    آمار اجرای نود
+                  </span>
+                  {onResetNodeStats && (nodeStats?.runCount ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onResetNodeStats(selectedNode.id)}
+                      title="بازنشانی آمار این نود"
+                      className="text-[10px] text-[#6B7280] hover:text-[#991B1B] flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>صفر کردن</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="bg-white border border-[#E2E5EB] rounded px-2.5 py-2">
+                    <div className="flex items-center gap-1 text-[10px] text-[#6B7280] mb-0.5">
+                      <Activity className="w-3 h-3 text-[#991B1B]" />
+                      <span>تعداد اجرا</span>
+                    </div>
+                    <div className="text-xs font-semibold font-mono tabular-nums text-[#181B20]">
+                      {(nodeStats?.runCount ?? 0).toLocaleString('fa-IR')}
+                      <span className="text-[10px] font-normal text-[#6B7280] mr-1">بار</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-white border border-[#E2E5EB] rounded px-2.5 py-2">
+                    <div className="flex items-center gap-1 text-[10px] text-[#6B7280] mb-0.5">
+                      <Clock className="w-3 h-3 text-[#1D4ED8]" />
+                      <span>آخرین به‌روزرسانی</span>
+                    </div>
+                    <div
+                      dir={nodeStats?.lastUpdatedAt ? 'ltr' : 'rtl'}
+                      title={
+                        nodeStats?.lastUpdatedAt
+                          ? new Date(nodeStats.lastUpdatedAt).toLocaleString('fa-IR')
+                          : undefined
+                      }
+                      className="text-xs font-semibold font-mono tabular-nums text-[#181B20] truncate text-right"
+                    >
+                      {nodeStats?.lastUpdatedAt
+                        ? new Date(nodeStats.lastUpdatedAt).toLocaleTimeString('fa-IR', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })
+                        : '—'}
+                    </div>
+                  </div>
                 </div>
               </div>
 

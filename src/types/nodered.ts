@@ -123,6 +123,12 @@ export interface NodeRuntimeStatus {
   updatedAt: number;
 }
 
+export interface NodeRuntimeStats {
+  runCount: number;
+  lastRunAt: number | null;
+  lastUpdatedAt: number | null;
+}
+
 export interface WirePulse {
   id: string;
   fromNodeId: string;

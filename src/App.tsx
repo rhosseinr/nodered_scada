@@ -3,6 +3,7 @@ import { Braces, LogOut, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { AccessControlView } from './components/AccessControlView';
 import { DashboardPreview } from './components/DashboardPreview';
 import { FlowCanvas } from './components/FlowCanvas';
+import { FlowTestingView } from './components/FlowTestingView';
 import { GuideView } from './components/GuideView';
 import { JsonModal } from './components/JsonModal';
 import { LoginScreen } from './components/LoginScreen';
@@ -32,11 +33,12 @@ import {
   type NRFlow,
   type NRNode,
   type NRNodeType,
+  type NodeRuntimeStats,
   type NodeRuntimeStatus,
   type WirePulse,
 } from './types/nodered';
 
-type AppView = 'editor' | 'dashboard' | 'access' | 'guide';
+type AppView = 'editor' | 'dashboard' | 'testing' | 'access' | 'guide';
 
 function cloneSampleFlows(): StoredFlow[] {
   return JSON.parse(JSON.stringify(SAMPLE_FLOWS)) as StoredFlow[];
@@ -76,7 +78,21 @@ function deriveStarterDashboards(flows: NRFlow[]): DashboardConfig[] {
 }
 
 export default function App() {
-  const { firebaseUser, profile, authReady, role, canEdit, isAdmin, logout } = useAuth();
+  const {
+    firebaseUser,
+    profile,
+    authMode,
+    isAuthenticated,
+    authReady,
+    firestoreOffline,
+    role,
+    canEdit,
+    isAdmin,
+    logout,
+  } = useAuth();
+  const isFirebaseSession =
+    authMode === 'firebase' && Boolean(firebaseUser && profile) && !firestoreOffline;
+  const actorUid = firebaseUser?.uid ?? profile?.uid ?? null;
 
   const [flows, setFlows] = useState<StoredFlow[]>(cloneSampleFlows);
   const [flowsLoading, setFlowsLoading] = useState(false);
@@ -89,6 +105,7 @@ export default function App() {
   const [inspectorTab, setInspectorTab] = useState<'debug' | 'props'>('debug');
   const [debugEntries, setDebugEntries] = useState<DebugEntry[]>([]);
   const [statuses, setStatuses] = useState<Record<string, NodeRuntimeStatus>>({});
+  const [nodeStats, setNodeStats] = useState<Record<string, NodeRuntimeStats>>({});
   const [pulses, setPulses] = useState<WirePulse[]>([]);
   const [dashboardValues, setDashboardValues] = useState<Record<string, DashboardValue>>({});
   const [dirtyFlowIds, setDirtyFlowIds] = useState<Set<string>>(new Set());
@@ -126,9 +143,20 @@ export default function App() {
     };
   }, []);
 
-  // Load workspace flows from Firestore once user profile is ready
   useEffect(() => {
-    if (!authReady || !firebaseUser || !profile) return;
+    if (authReady && authMode === 'firebase' && firestoreOffline) {
+      showToast('ارتباط با دیتابیس ابری برقرار نشد؛ محیط کاری موقتاً در حالت آفلاین فعال است');
+    }
+  }, [authReady, authMode, firestoreOffline, showToast]);
+
+  // Load workspace flows from Firestore once Firebase user profile is ready; otherwise use local samples
+  useEffect(() => {
+    if (!authReady || !isAuthenticated) return;
+    if (!isFirebaseSession) {
+      setFlowsLoading(false);
+      setDashboards((prev) => (prev.length > 0 ? prev : deriveStarterDashboards(flowsRef.current)));
+      return;
+    }
     let cancelled = false;
     setFlowsLoading(true);
     void loadFlowsFromFirestore()
@@ -160,11 +188,17 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, firebaseUser, profile, showToast]);
+  }, [authReady, isAuthenticated, isFirebaseSession, showToast]);
 
-  // Load managed dashboards from Firestore once user profile is ready
+  // Load managed dashboards from Firestore once Firebase user profile is ready
   useEffect(() => {
-    if (!authReady || !firebaseUser || !profile) return;
+    if (!authReady || !isAuthenticated) return;
+    if (!isFirebaseSession) {
+      setDashboardsLoading(false);
+      setDashboardsSynced(false);
+      setDashboards((prev) => (prev.length > 0 ? prev : deriveStarterDashboards(flowsRef.current)));
+      return;
+    }
     let cancelled = false;
     setDashboardsLoading(true);
     void loadDashboardsFromFirestore()
@@ -192,7 +226,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, firebaseUser, profile, showToast]);
+  }, [authReady, isAuthenticated, isFirebaseSession, showToast]);
 
   const executeNode = useCallback((flowId: string, nodeId: string) => {
     const targetFlow = flowsRef.current.find((f) => f.id === flowId);
@@ -208,6 +242,19 @@ export default function App() {
       },
       onStatus: (nId, status) => {
         setStatuses((prev) => ({ ...prev, [nId]: status }));
+      },
+      onNodeRun: (nId, updatedAt) => {
+        setNodeStats((prev) => {
+          const current = prev[nId];
+          return {
+            ...prev,
+            [nId]: {
+              runCount: (current?.runCount ?? 0) + 1,
+              lastRunAt: updatedAt,
+              lastUpdatedAt: updatedAt,
+            },
+          };
+        });
       },
       onPulse: (fromNodeId, fromPort, toNodeId) => {
         const pulseId = `${fromNodeId}-${toNodeId}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
@@ -264,7 +311,7 @@ export default function App() {
 
   // Optional auto-repeat timer for inject nodes with repeatSec > 0
   useEffect(() => {
-    if (!authReady || !firebaseUser || !activeFlow) return;
+    if (!authReady || !isAuthenticated || !activeFlow) return;
     const intervals: number[] = [];
     for (const node of activeFlow.nodes) {
       if (isSensorSourceNode(node) && node.repeatSec && node.repeatSec > 0) {
@@ -278,7 +325,7 @@ export default function App() {
     return () => {
       intervals.forEach((id) => window.clearInterval(id));
     };
-  }, [authReady, firebaseUser, activeFlow, executeNode]);
+  }, [authReady, isAuthenticated, activeFlow, executeNode]);
 
   function markDirty(flowId: string) {
     setDirtyFlowIds((prev) => {
@@ -289,7 +336,7 @@ export default function App() {
   }
 
   async function handleDeploy() {
-    if (!canEdit || !firebaseUser) {
+    if (!canEdit || !actorUid) {
       showToast('نقش شما مجوز ذخیره و دیپلوی جریان‌ها را ندارد');
       return;
     }
@@ -303,15 +350,21 @@ export default function App() {
 
     if (targets.length === 0) return;
 
+    if (!isFirebaseSession) {
+      setDirtyFlowIds(new Set());
+      showToast('تغییرات در نشست محلی اعمال شدند (برای ذخیره ابری با گوگل وارد شوید)');
+      return;
+    }
+
     setDeploying(true);
     try {
       for (const f of targets) {
-        await saveFlowToFirestore(f, firebaseUser.uid);
+        await saveFlowToFirestore(f, actorUid);
       }
       setFlows((prev) =>
         prev.map((f) =>
           targets.some((t) => t.id === f.id)
-            ? { ...f, ownerId: f.ownerId ?? firebaseUser.uid, updatedBy: firebaseUser.uid }
+            ? { ...f, ownerId: f.ownerId ?? actorUid, updatedBy: actorUid }
             : f
         )
       );
@@ -376,6 +429,27 @@ export default function App() {
       ...flow,
       nodes: flow.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n)),
     }));
+    const now = Date.now();
+    setNodeStats((prev) => {
+      const current = prev[nodeId];
+      return {
+        ...prev,
+        [nodeId]: {
+          runCount: current?.runCount ?? 0,
+          lastRunAt: current?.lastRunAt ?? null,
+          lastUpdatedAt: now,
+        },
+      };
+    });
+  }
+
+  function handleResetNodeStats(nodeId: string) {
+    setNodeStats((prev) => {
+      if (!prev[nodeId]) return prev;
+      const next = { ...prev };
+      delete next[nodeId];
+      return next;
+    });
   }
 
   function handleDeleteNode(nodeId: string) {
@@ -389,6 +463,12 @@ export default function App() {
           wires: (n.wires ?? []).map((portTargets) => portTargets.filter((t) => t !== nodeId)),
         })),
     }));
+    setNodeStats((prev) => {
+      if (!prev[nodeId]) return prev;
+      const next = { ...prev };
+      delete next[nodeId];
+      return next;
+    });
     if (selectedNodeId === nodeId) {
       setSelectedNodeId(null);
       setInspectorTab('debug');
@@ -428,14 +508,14 @@ export default function App() {
   }
 
   function handleCreateFlow() {
-    if (!canEdit || !firebaseUser) return;
+    if (!canEdit || !actorUid) return;
     const id = `flow-${Date.now().toString(36)}`;
     const newFlow: StoredFlow = {
       id,
       label: `جریان جدید ${flows.length + 1}`,
       description: 'جریان سفارشی کاربر',
-      ownerId: firebaseUser.uid,
-      updatedBy: firebaseUser.uid,
+      ownerId: actorUid,
+      updatedBy: actorUid,
       nodes: [
         NODE_CATALOG.inject.createDefault(id, 80, 120, `${id}-inj`),
         NODE_CATALOG.debug.createDefault(id, 340, 120, `${id}-dbg`),
@@ -452,7 +532,7 @@ export default function App() {
 
   function canDeleteFlow(flow: StoredFlow): boolean {
     if (isAdmin) return true;
-    if (role === 'editor' && (!flow.ownerId || flow.ownerId === firebaseUser?.uid)) {
+    if (role === 'editor' && (!flow.ownerId || flow.ownerId === actorUid)) {
       return true;
     }
     return false;
@@ -474,7 +554,7 @@ export default function App() {
       next.delete(flow.id);
       return next;
     });
-    if (flow.ownerId) {
+    if (isFirebaseSession && flow.ownerId) {
       try {
         await deleteFlowFromFirestore(flow.id);
       } catch {
@@ -493,6 +573,7 @@ export default function App() {
     setSelectedNodeId(null);
     setDebugEntries([]);
     setStatuses({});
+    setNodeStats({});
     setDashboardValues({});
     setDirtyFlowIds(new Set(defaults.map((f) => f.id)));
     flowContextRef.current.clear();
@@ -500,15 +581,15 @@ export default function App() {
   }
 
   function handleImportFlow(imported: NRFlow) {
-    if (!canEdit || !firebaseUser) return;
+    if (!canEdit || !actorUid) return;
     const uniqueId = flows.some((f) => f.id === imported.id)
       ? `${imported.id}-${Date.now().toString(36)}`
       : imported.id;
     const nextFlow: StoredFlow = {
       ...imported,
       id: uniqueId,
-      ownerId: firebaseUser.uid,
-      updatedBy: firebaseUser.uid,
+      ownerId: actorUid,
+      updatedBy: actorUid,
       nodes: imported.nodes.map((n) => ({ ...n, z: uniqueId })),
     };
     setFlows((prev) => [...prev, nextFlow]);
@@ -522,7 +603,7 @@ export default function App() {
   function canDeleteDashboard(dashboard: DashboardConfig): boolean {
     if (isAdmin) return true;
     if (dashboard.isLocalStarter && canEdit) return true;
-    if (role === 'editor' && dashboard.ownerId === firebaseUser?.uid) return true;
+    if (role === 'editor' && dashboard.ownerId === actorUid) return true;
     return false;
   }
 
@@ -537,7 +618,7 @@ export default function App() {
     },
     existing?: DashboardConfig | null
   ): Promise<boolean> {
-    if (!canEdit || !firebaseUser) {
+    if (!canEdit || !actorUid) {
       showToast('نقش شما مجوز مدیریت داشبوردها را ندارد');
       return false;
     }
@@ -549,16 +630,35 @@ export default function App() {
       category: draft.category,
       widgetIds: draft.widgetIds,
       isDefault: draft.isDefault,
-      ownerId: existing?.ownerId ?? firebaseUser.uid,
-      updatedBy: firebaseUser.uid,
+      ownerId: existing?.ownerId ?? actorUid,
+      updatedBy: actorUid,
       isLocalStarter: existing?.isLocalStarter ?? false,
     };
 
+    if (!isFirebaseSession) {
+      setDashboards((prev) => {
+        const existsInList = prev.some((d) => d.id === base.id);
+        let next = existsInList
+          ? prev.map((d) => (d.id === base.id ? { ...base, isLocalStarter: true } : d))
+          : [...prev, { ...base, isLocalStarter: true }];
+        if (draft.isDefault) {
+          next = next.map((d) => ({ ...d, isDefault: d.id === base.id }));
+        }
+        return [...next].sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+      });
+      showToast(
+        existing
+          ? 'تغییرات داشبورد در نشست محلی ذخیره شد'
+          : 'داشبورد جدید در نشست محلی ساخته شد'
+      );
+      return true;
+    }
+
     try {
-      const saved = await saveDashboardToFirestore(base, firebaseUser.uid);
+      const saved = await saveDashboardToFirestore(base, actorUid);
 
       if (draft.isDefault) {
-        await setDefaultDashboardInFirestore(saved, dashboards, firebaseUser.uid);
+        await setDefaultDashboardInFirestore(saved, dashboards, actorUid);
       }
 
       setDashboards((prev) => {
@@ -586,7 +686,7 @@ export default function App() {
   }
 
   async function handleDuplicateDashboard(source: DashboardConfig) {
-    if (!canEdit || !firebaseUser) {
+    if (!canEdit || !actorUid) {
       showToast('نقش شما مجوز کپی کردن داشبورد را ندارد');
       return;
     }
@@ -599,8 +699,16 @@ export default function App() {
       widgetIds: [...source.widgetIds],
       isDefault: false,
     };
+    if (!isFirebaseSession) {
+      setDashboards((prev) => [
+        ...prev,
+        { ...copyDraft, ownerId: actorUid, updatedBy: actorUid, isLocalStarter: true },
+      ]);
+      showToast(`کپی «${copyDraft.title}» در نشست محلی ساخته شد`);
+      return;
+    }
     try {
-      const saved = await saveDashboardToFirestore(copyDraft, firebaseUser.uid);
+      const saved = await saveDashboardToFirestore(copyDraft, actorUid);
       setDashboards((prev) => [...prev, saved]);
       setDashboardsSynced(true);
       showToast(`کپی «${saved.title}» ساخته شد`);
@@ -610,19 +718,28 @@ export default function App() {
   }
 
   async function handleSetDefaultDashboard(target: DashboardConfig) {
-    if (!canEdit || !firebaseUser) {
+    if (!canEdit || !actorUid) {
       showToast('نقش شما مجوز تغییر داشبورد پیش‌فرض را ندارد');
       return;
     }
+    if (!isFirebaseSession) {
+      setDashboards((prev) =>
+        prev
+          .map((d) => ({ ...d, isDefault: d.id === target.id }))
+          .sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
+      );
+      showToast(`«${target.title}» به‌عنوان داشبورد پیش‌فرض نشست محلی تنظیم شد`);
+      return;
+    }
     try {
-      await setDefaultDashboardInFirestore(target, dashboards, firebaseUser.uid);
+      await setDefaultDashboardInFirestore(target, dashboards, actorUid);
       setDashboards((prev) =>
         prev
           .map((d) => ({
             ...d,
             isDefault: d.id === target.id,
             isLocalStarter: d.id === target.id ? false : d.isLocalStarter,
-            ownerId: d.id === target.id ? d.ownerId ?? firebaseUser.uid : d.ownerId,
+            ownerId: d.id === target.id ? d.ownerId ?? actorUid : d.ownerId,
           }))
           .sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
       );
@@ -638,7 +755,7 @@ export default function App() {
       showToast('شما مجوز حذف این داشبورد را ندارید');
       return;
     }
-    if (!target.isLocalStarter && dashboardsSynced) {
+    if (isFirebaseSession && !target.isLocalStarter && dashboardsSynced) {
       try {
         await deleteDashboardFromFirestore(target.id);
       } catch {
@@ -659,7 +776,7 @@ export default function App() {
     );
   }
 
-  if (!firebaseUser) {
+  if (!isAuthenticated) {
     return <LoginScreen />;
   }
 
@@ -686,6 +803,7 @@ export default function App() {
             [
               { id: 'editor', label: 'بوم جریان' },
               { id: 'dashboard', label: 'داشبوردها' },
+              { id: 'testing', label: 'تست جریان' },
               { id: 'access', label: 'دسترسی' },
               { id: 'guide', label: 'راهنما' },
             ] as const
@@ -790,6 +908,7 @@ export default function App() {
         ) : (
           <div className="py-2.5 text-xs text-[#6B7280] whitespace-nowrap">
             {view === 'dashboard' && 'لیست و مدیریت داشبوردهای فضای کاری'}
+            {view === 'testing' && 'تست خودکار و بررسی تحویل پیام از ورودی به خروجی'}
             {view === 'access' && 'مدیریت نقش‌ها و سطح دسترسی کاربران'}
             {view === 'guide' && 'راهنمای سریع کار با Node-RED'}
           </div>
@@ -820,7 +939,7 @@ export default function App() {
 
           <div className="flex items-center gap-2 text-xs text-[#4B5563] border-r border-[#E2E5EB] pr-3 whitespace-nowrap">
             <span className="font-medium text-[#181B20]">
-              {profile?.displayName || firebaseUser.displayName || 'کاربر'}
+              {profile?.displayName || firebaseUser?.displayName || 'کاربر'}
             </span>
             <span aria-hidden="true">·</span>
             <span>{ROLE_LABELS[role]}</span>
@@ -857,6 +976,7 @@ export default function App() {
 
           <NodeInspector
             selectedNode={selectedNode}
+            nodeStats={selectedNode ? nodeStats[selectedNode.id] ?? null : null}
             activeTab={inspectorTab}
             debugEntries={debugEntries}
             readOnly={!canEdit}
@@ -865,6 +985,7 @@ export default function App() {
             onDeleteNode={handleDeleteNode}
             onTriggerNode={(nodeId) => executeNode(activeFlow.id, nodeId)}
             onClearDebug={() => setDebugEntries([])}
+            onResetNodeStats={handleResetNodeStats}
           />
         </div>
       )}
@@ -891,6 +1012,21 @@ export default function App() {
           onDuplicateDashboard={handleDuplicateDashboard}
           onSetDefaultDashboard={handleSetDefaultDashboard}
           onDeleteDashboard={handleDeleteDashboard}
+        />
+      )}
+
+      {view === 'testing' && (
+        <FlowTestingView
+          flows={flows}
+          activeFlowId={activeFlowId}
+          onOpenFlow={(flowId) => {
+            if (flows.some((f) => f.id === flowId)) {
+              setActiveFlowId(flowId);
+              setSelectedNodeId(null);
+              setView('editor');
+            }
+          }}
+          onNotify={showToast}
         />
       )}
 

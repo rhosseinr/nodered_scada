@@ -150,6 +150,7 @@ function extractNumericValue(payload: unknown): number | null {
 export interface ExecutionCallbacks {
   onDebug: (entry: DebugEntry) => void;
   onStatus: (nodeId: string, status: NodeRuntimeStatus) => void;
+  onNodeRun?: (nodeId: string, updatedAt: number) => void;
   onPulse: (fromNodeId: string, fromPort: number, toNodeId: string) => void;
   onDashboardUpdate: (
     update: Omit<DashboardValue, 'history' | 'rows' | 'envHistory'> & {
@@ -263,6 +264,7 @@ export function triggerNodeMessage(
 ): void {
   const sourceNode = flow.nodes.find((n) => n.id === sourceNodeId);
   if (!sourceNode) return;
+  callbacks.onNodeRun?.(sourceNode.id, Date.now());
 
   let payload: unknown;
   try {
@@ -532,6 +534,7 @@ function processNode(
   callbacks: ExecutionCallbacks,
   depth: number
 ): void {
+  callbacks.onNodeRun?.(node.id, Date.now());
   switch (node.type) {
     case 'debug': {
       callbacks.onStatus(node.id, {

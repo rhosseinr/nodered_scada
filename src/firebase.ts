@@ -7,12 +7,25 @@ import {
   inMemoryPersistence,
   setPersistence,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  initializeFirestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// Use forced long-polling so Firestore stays reachable inside iframes, proxies, and VPNs
+// where default WebChannel streaming often drops with code=unavailable / client is offline.
+export const db = initializeFirestore(
+  app,
+  {
+    experimentalForceLongPolling: true,
+    ignoreUndefinedProperties: true,
+  },
+  firebaseConfig.firestoreDatabaseId
+);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -33,6 +46,24 @@ export const authPersistenceReady: Promise<void> = (async () => {
     }
   }
 })();
+
+export function isFirestoreOfflineError(error: unknown): boolean {
+  const rec = error as { code?: string; message?: string } | null;
+  const code = String(rec?.code ?? '').toLowerCase();
+  const message = String(
+    error instanceof Error ? error.message : rec?.message ?? error ?? ''
+  ).toLowerCase();
+
+  return (
+    code === 'unavailable' ||
+    code === 'failed-precondition' ||
+    message.includes('the client is offline') ||
+    message.includes('client is offline') ||
+    message.includes('could not reach cloud firestore backend') ||
+    message.includes('code=unavailable') ||
+    message.includes('network-request-failed')
+  );
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -82,7 +113,11 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  if (isFirestoreOfflineError(error)) {
+    console.warn('Firestore unavailable (offline mode): ', JSON.stringify(errInfo));
+  } else {
+    console.error('Firestore Error: ', JSON.stringify(errInfo));
+  }
   throw new Error(JSON.stringify(errInfo));
 }
 
@@ -90,8 +125,10 @@ async function testConnection() {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    if (isFirestoreOfflineError(error)) {
+      console.warn(
+        'Firestore backend is currently unreachable; app will fall back to local workspace mode until connectivity is restored.'
+      );
     }
   }
 }
