@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Braces, LogOut, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { ArrowRight, Braces, Menu, RotateCcw, Trash2 } from 'lucide-react';
 import { AccessControlView } from './components/AccessControlView';
+import { AppSidebar, type AppView } from './components/AppSidebar';
 import { DashboardPreview } from './components/DashboardPreview';
 import { FlowCanvas } from './components/FlowCanvas';
+import { FlowsTableView } from './components/FlowsTableView';
 import { FlowTestingView } from './components/FlowTestingView';
 import { GuideView } from './components/GuideView';
 import { JsonModal } from './components/JsonModal';
@@ -37,8 +39,6 @@ import {
   type NodeRuntimeStatus,
   type WirePulse,
 } from './types/nodered';
-
-type AppView = 'editor' | 'dashboard' | 'testing' | 'access' | 'guide';
 
 function cloneSampleFlows(): StoredFlow[] {
   return JSON.parse(JSON.stringify(SAMPLE_FLOWS)) as StoredFlow[];
@@ -101,6 +101,9 @@ export default function App() {
   const [dashboardsSynced, setDashboardsSynced] = useState(false);
   const [activeFlowId, setActiveFlowId] = useState<string>(SAMPLE_FLOWS[0].id);
   const [view, setView] = useState<AppView>('editor');
+  const [editorMode, setEditorMode] = useState<'list' | 'canvas'>('list');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<'debug' | 'props'>('debug');
   const [debugEntries, setDebugEntries] = useState<DebugEntry[]>([]);
@@ -526,6 +529,7 @@ export default function App() {
     setActiveFlowId(id);
     setSelectedNodeId(null);
     setView('editor');
+    setEditorMode('canvas');
     markDirty(id);
     showToast('جریان جدید ساخته شد — برای ذخیره روی دیپلوی کلیک کنید');
   }
@@ -596,6 +600,7 @@ export default function App() {
     setActiveFlowId(uniqueId);
     setSelectedNodeId(null);
     setView('editor');
+    setEditorMode('canvas');
     markDirty(uniqueId);
     showToast(`جریان «${nextFlow.label}» بارگذاری شد`);
   }
@@ -782,54 +787,61 @@ export default function App() {
 
   const isDirty = dirtyFlowIds.size > 0;
 
+  const userDisplayName = profile?.displayName || firebaseUser?.displayName || 'کاربر';
+
   return (
-    <div className="h-screen flex flex-col bg-[#F4F5F7] text-[#181B20] overflow-hidden">
-      {/* Top Bar Contract: exactly 3 zones (wordmark, concise nav links, 1 primary action) */}
-      <header className="h-14 shrink-0 bg-[#181B20] text-white px-5 flex items-center justify-between gap-8 border-b border-[#2A2F38]">
-        <a
-          href="#top"
-          onClick={(e) => {
-            e.preventDefault();
-            setView('editor');
-          }}
-          dir="ltr"
-          className="text-base font-bold tracking-tight whitespace-nowrap shrink-0 text-white"
-        >
-          Node-RED Studio
-        </a>
+    <div className="h-screen flex bg-[#F4F5F7] text-[#181B20] overflow-hidden">
+      <AppSidebar
+        view={view}
+        onSelectView={(nextView) => {
+          setView(nextView);
+          if (nextView === 'editor') setEditorMode('list');
+        }}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        canEdit={canEdit}
+        isDirty={isDirty}
+        deploying={deploying}
+        onDeploy={() => void handleDeploy()}
+        userName={userDisplayName}
+        roleLabel={ROLE_LABELS[role]}
+        onLogout={() => void logout()}
+      />
 
-        <nav className="flex items-center gap-5 sm:gap-6 text-sm font-medium overflow-x-auto">
-          {(
-            [
-              { id: 'editor', label: 'بوم جریان' },
-              { id: 'dashboard', label: 'داشبوردها' },
-              { id: 'testing', label: 'تست جریان' },
-              { id: 'access', label: 'دسترسی' },
-              { id: 'guide', label: 'راهنما' },
-            ] as const
-          ).map((item) => (
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+        {/* Mobile header bar (only shown below lg) */}
+        <header className="lg:hidden h-12 shrink-0 bg-[#181B20] text-white px-4 flex items-center justify-between gap-3 border-b border-[#2A2F38]">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
-              key={item.id}
               type="button"
-              onClick={() => setView(item.id)}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                view === item.id
-                  ? 'border-[#DC2626] text-white'
-                  : 'border-transparent text-[#9CA3AF] hover:text-white'
-              }`}
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="باز کردن منو"
+              className="p-1.5 text-[#D1D5DB] hover:text-white rounded-md cursor-pointer shrink-0"
             >
-              {item.label}
+              <Menu className="w-5 h-5" />
             </button>
-          ))}
-        </nav>
+            <a
+              href="#top"
+              onClick={(e) => {
+                e.preventDefault();
+                setView('editor');
+                setEditorMode('list');
+              }}
+              dir="ltr"
+              className="text-sm font-bold tracking-tight whitespace-nowrap shrink-0 text-white"
+            >
+              Node-RED Studio
+            </a>
+          </div>
 
-        <div className="shrink-0">
-          {canEdit ? (
+          {canEdit && (
             <button
               type="button"
               disabled={deploying}
               onClick={() => void handleDeploy()}
-              className={`px-4 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+              className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
                 isDirty
                   ? 'bg-[#B91C1C] hover:bg-[#991B1B] text-white'
                   : 'bg-[#2D333D] hover:bg-[#3B4250] text-[#E5E7EB]'
@@ -837,126 +849,101 @@ export default function App() {
             >
               {deploying ? 'در حال ذخیره...' : isDirty ? 'دیپلوی تغییرات' : 'دیپلوی'}
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void logout()}
-              className="px-3.5 py-1.5 text-xs font-medium rounded-md bg-[#2D333D] hover:bg-[#3B4250] text-[#E5E7EB] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              خروج
-            </button>
           )}
-        </div>
-      </header>
+        </header>
 
-      {/* Workspace identity & toolbar bar */}
-      <div className="bg-white border-b border-[#E2E5EB] px-4 flex items-center justify-between gap-3 overflow-x-auto shrink-0">
-        {view === 'editor' ? (
-          <div className="flex items-center gap-1 min-w-0">
-            {flowsLoading && (
-              <span className="text-[11px] text-[#6B7280] pl-2 whitespace-nowrap">
-                در حال همگام‌سازی...
-              </span>
-            )}
-            {flows.map((flow) => {
-              const active = flow.id === activeFlow.id;
-              return (
-                <div
-                  key={flow.id}
-                  className={`flex items-center border-b-2 transition-colors shrink-0 ${
-                    active
-                      ? 'border-[#991B1B] bg-[#FAFAFB] text-[#181B20]'
-                      : 'border-transparent text-[#6B7280] hover:text-[#181B20]'
-                  }`}
-                >
+        {/* Contextual canvas toolbar (only when editing a flow canvas) */}
+        {view === 'editor' && editorMode === 'canvas' && (
+          <div className="bg-white border-b border-[#E2E5EB] px-4 flex items-center justify-between gap-3 overflow-x-auto shrink-0">
+            <div className="flex items-center gap-3 min-w-0 py-2">
+              <button
+                type="button"
+                onClick={() => setEditorMode('list')}
+                className="text-xs font-medium text-[#6B7280] hover:text-[#991B1B] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowRight className="w-3.5 h-3.5" />
+                <span>لیست جریان‌ها</span>
+              </button>
+              <span aria-hidden="true" className="h-4 w-px bg-[#E2E5EB] shrink-0" />
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-xs font-semibold text-[#181B20] truncate">
+                  {activeFlow.label}
+                </span>
+                {dirtyFlowIds.has(activeFlow.id) && (
+                  <span className="text-[11px] text-[#991B1B] whitespace-nowrap shrink-0">
+                    ذخیره‌نشده
+                  </span>
+                )}
+                {flows.length > 1 && canDeleteFlow(activeFlow) && (
                   <button
                     type="button"
                     onClick={() => {
-                      setActiveFlowId(flow.id);
-                      setSelectedNodeId(null);
+                      void handleDeleteFlow(activeFlow).then(() => setEditorMode('list'));
                     }}
-                    className="px-3.5 py-2.5 text-xs font-medium whitespace-nowrap cursor-pointer"
+                    title="حذف این جریان"
+                    aria-label="حذف این جریان"
+                    className="p-1 text-[#9CA3AF] hover:text-[#DC2626] rounded cursor-pointer shrink-0"
                   >
-                    {flow.label}
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
-                  {flows.length > 1 && active && canDeleteFlow(flow) && (
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteFlow(flow)}
-                      title="حذف این تب جریان"
-                      className="pl-2 text-[#9CA3AF] hover:text-[#DC2626] cursor-pointer"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
+                )}
+              </div>
+            </div>
 
             {canEdit && (
-              <button
-                type="button"
-                onClick={handleCreateFlow}
-                className="px-2.5 py-2 text-xs font-medium text-[#6B7280] hover:text-[#991B1B] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                title="ایجاد جریان جدید"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>جدید</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0 py-1.5">
+                <button
+                  type="button"
+                  onClick={() => setJsonModalMode('export')}
+                  className="px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F3F4F6] border border-[#E2E5EB] rounded-md flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Braces className="w-3.5 h-3.5" />
+                  <span>ورودی / خروجی JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetSamples}
+                  className="px-2.5 py-1.5 text-xs font-medium text-[#6B7280] hover:text-[#181B20] hover:bg-[#F3F4F6] rounded-md flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  title="بازگردانی نمونه‌های پیش‌فرض"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">بازگردانی</span>
+                </button>
+              </div>
             )}
-          </div>
-        ) : (
-          <div className="py-2.5 text-xs text-[#6B7280] whitespace-nowrap">
-            {view === 'dashboard' && 'لیست و مدیریت داشبوردهای فضای کاری'}
-            {view === 'testing' && 'تست خودکار و بررسی تحویل پیام از ورودی به خروجی'}
-            {view === 'access' && 'مدیریت نقش‌ها و سطح دسترسی کاربران'}
-            {view === 'guide' && 'راهنمای سریع کار با Node-RED'}
           </div>
         )}
 
-        <div className="flex items-center gap-3 shrink-0 py-1.5">
-          {view === 'editor' && canEdit && (
-            <>
-              <button
-                type="button"
-                onClick={() => setJsonModalMode('export')}
-                className="px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F3F4F6] border border-[#E2E5EB] rounded-md flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-              >
-                <Braces className="w-3.5 h-3.5" />
-                <span>ورودی / خروجی JSON</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleResetSamples}
-                className="px-2.5 py-1.5 text-xs font-medium text-[#6B7280] hover:text-[#181B20] hover:bg-[#F3F4F6] rounded-md flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                title="بازگردانی نمونه‌های پیش‌فرض"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">بازگردانی</span>
-              </button>
-            </>
-          )}
-
-          <div className="flex items-center gap-2 text-xs text-[#4B5563] border-r border-[#E2E5EB] pr-3 whitespace-nowrap">
-            <span className="font-medium text-[#181B20]">
-              {profile?.displayName || firebaseUser?.displayName || 'کاربر'}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>{ROLE_LABELS[role]}</span>
-            <button
-              type="button"
-              onClick={() => void logout()}
-              title="خروج از حساب"
-              className="p-1 text-[#6B7280] hover:text-[#991B1B] rounded cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      </div>
-
       {/* Main content area */}
-      {view === 'editor' && (
+      {view === 'editor' && editorMode === 'list' && (
+        <FlowsTableView
+          flows={flows}
+          activeFlowId={activeFlow.id}
+          dirtyFlowIds={dirtyFlowIds}
+          flowsLoading={flowsLoading}
+          canEdit={canEdit}
+          canDeleteFlow={canDeleteFlow}
+          onOpenFlow={(flowId) => {
+            setActiveFlowId(flowId);
+            setSelectedNodeId(null);
+            setEditorMode('canvas');
+          }}
+          onTestFlow={(flowId) => {
+            setActiveFlowId(flowId);
+            setView('testing');
+          }}
+          onExportFlow={(flowId) => {
+            setActiveFlowId(flowId);
+            setJsonModalMode('export');
+          }}
+          onImportJson={() => setJsonModalMode('import')}
+          onCreateFlow={handleCreateFlow}
+          onResetSamples={handleResetSamples}
+          onDeleteFlow={handleDeleteFlow}
+        />
+      )}
+
+      {view === 'editor' && editorMode === 'canvas' && (
         <div className="flex-1 flex flex-col lg:flex-row min-h-0">
           <NodePalette onAddNode={(type) => handleAddNode(type)} readOnly={!canEdit} />
 
@@ -1007,7 +994,10 @@ export default function App() {
               return { ...prev, [nodeId]: { ...target, rows: [] } };
             })
           }
-          onGoToCanvas={() => setView('editor')}
+          onGoToCanvas={() => {
+            setView('editor');
+            setEditorMode('canvas');
+          }}
           onSaveDashboard={handleSaveDashboard}
           onDuplicateDashboard={handleDuplicateDashboard}
           onSetDefaultDashboard={handleSetDefaultDashboard}
@@ -1024,6 +1014,7 @@ export default function App() {
               setActiveFlowId(flowId);
               setSelectedNodeId(null);
               setView('editor');
+              setEditorMode('canvas');
             }
           }}
           onNotify={showToast}
@@ -1046,9 +1037,12 @@ export default function App() {
             }
             setSelectedNodeId(null);
             setView('editor');
+            setEditorMode('canvas');
           }}
         />
       )}
+
+      </div>
 
       {jsonModalMode && canEdit && (
         <JsonModal
