@@ -1,0 +1,6 @@
+{
+  "name": "Node-RED Studio",
+  "description": "محیط تعاملی ساخت، اجرا و دیباگ جریان‌های Node-RED با نمونه‌های آماده اینترنت اشیا، فیلتر داده و خروجی JSON واقعی",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
